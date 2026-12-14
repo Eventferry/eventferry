@@ -1,5 +1,12 @@
 # @eventferry/all
 
+## 3.4.4
+
+### Patch Changes
+
+- Updated dependencies [8784622]
+  - @eventferry/mysql@3.4.3
+
 ## 3.4.3
 
 ### Patch Changes
