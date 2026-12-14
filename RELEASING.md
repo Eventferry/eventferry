@@ -23,11 +23,37 @@ pnpm changeset
 # get a `patch` bump (via `updateInternalDependencies: "patch"`).
 #
 # Open the PR; once it merges, release.yml opens a "Version Packages" PR.
-# Merge that PR; release.yml publishes via npm OIDC trusted publishing.
+# Merge that PR; release.yml stages the new versions via npm OIDC trusted
+# publishing. Approve them with 2FA (see below) to make them public.
 ```
 
 That's it. No manual corrections. The "Path B" force-push procedure that
 used to live here is no longer needed.
+
+## Approving a release (staged publishing)
+
+release.yml never publishes directly. `scripts/stage-publish.mjs` runs
+`npm stage publish` for every public package whose `name@version` has no
+git tag yet, then pushes that tag. A staged version is invisible until a
+maintainer approves it with 2FA:
+
+- On npmjs.com: account settings → **Staged Packages**, review, then
+  **Approve** (or select several versions and approve them as one batch).
+- In the CLI: `npm stage list`, `npm stage view <id>`, `npm stage approve <id>`.
+
+Approve `@eventferry/core` together with, or before, the packages that
+depend on it. The GitHub release and git tag already exist once the
+version is staged.
+
+Each package's trusted publisher on npmjs.com should allow only
+`npm stage publish`, not `npm publish`, and its publishing access should be
+"Require two-factor authentication and disallow tokens". Without that,
+anything running in release.yml could still publish directly.
+
+If the workflow fails after staging a package but before pushing its tag,
+the next run fails on that package because the version already exists as
+staged. Push the tag by hand (`git tag <name>@<version> && git push origin
+<name>@<version>`) and re-run.
 
 ## How the config works
 
