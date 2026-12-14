@@ -16,6 +16,13 @@ import { rowToRecord, type OutboxRow } from "./row.js";
  */
 export interface MysqlQueryable {
   query(sql: string, values?: unknown[]): Promise<[unknown, unknown]>;
+  /**
+   * Optional prepared-statement path (mysql2 `Pool`/`PoolConnection` have it).
+   * When present, `enqueue` binds values server-side through it instead of
+   * `query`, whose client-side escaping is wrong under `NO_BACKSLASH_ESCAPES`.
+   * Values are typed narrowly so mysql2's own `execute` signature stays assignable.
+   */
+  execute?(sql: string, values?: (string | null)[]): Promise<[unknown, unknown]>;
 }
 
 /**
@@ -120,16 +127,20 @@ export class MysqlStore implements OutboxStore {
       VALUES
         (?, ?, ?, ?, ?, ?, ?, ?, 0)
     `;
-    await tx.query(sql, [
+    const values = [
       messageId,
       msg.aggregateType,
       msg.aggregateId,
       msg.topic,
-      msg.key ?? null,
+      msg.key,
       JSON.stringify(msg.payload),
       JSON.stringify(headers),
-      msg.traceId ?? null,
-    ]);
+      msg.traceId,
+      // query() writes undefined as NULL but execute() throws on it; keep NULL.
+    ].map((v) => v ?? null);
+    // Prefer server-side binding: query() interpolates on the client, and that
+    // escaping is unsafe if the server runs with NO_BACKSLASH_ESCAPES.
+    await (tx.execute ? tx.execute(sql, values) : tx.query(sql, values));
     return messageId;
   }
 

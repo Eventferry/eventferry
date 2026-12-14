@@ -7,25 +7,56 @@ on:
 # Avoid overlapping release runs on rapid pushes.
 concurrency: release-${{ github.ref }}
 
+# Read-only by default; only the release job below gets write + OIDC.
 permissions:
-  contents: write # push the version-bump commit / create the "Version Packages" PR
-  pull-requests: write # open the "Version Packages" PR
-  id-token: write # OIDC trusted publishing + npm provenance (no NPM_TOKEN needed)
+  contents: read
 
 jobs:
-  release:
+  # Runs dependency code (install scripts, tsup, vitest) with a read-only token,
+  # no persisted git credentials and no OIDC, then hands the built dist/ folders on.
+  build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test:run # unit tests gate the publish (integration runs in ci.yml)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: packages/*/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the version-bump commit / create the "Version Packages" PR
+      pull-requests: write # open the "Version Packages" PR
+      id-token: write # OIDC trusted publishing + npm provenance (no NPM_TOKEN needed)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
           registry-url: "https://registry.npmjs.org"
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm test:run # unit tests gate the publish (integration runs in ci.yml)
+      # Only the Changesets CLI is needed here; no build, so no lifecycle scripts.
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      # Restores packages/<name>/dist from the build job (paths are relative to packages/).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: packages
 
       # Two-phase Changesets flow:
       #  • If changesets exist  → opens/updates a "Version Packages" PR (bumps + CHANGELOGs).
@@ -34,7 +65,7 @@ jobs:
       #    with build provenance. pnpm converts workspace:* to real versions.
       - name: Version packages or publish to npm
         # v2 requires Changesets CLI v3; this repo is on @changesets/cli v2.
-        uses: changesets/action@v1
+        uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
         with:
           version: pnpm changeset version
           # A push right after a release can see npm still listing the old versions (the registry

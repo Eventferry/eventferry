@@ -171,7 +171,72 @@ describe("MysqlStore.enqueue", () => {
     });
     expect(tx.calls[0]?.sql).toContain("INSERT INTO `my_outbox`");
   });
+
+  it("binds server-side via execute() when the queryable has it", async () => {
+    const tx = new FakeExecQ();
+    const store = new MysqlStore({ pool: new FakePool() });
+    await store.enqueue(tx, {
+      messageId: "11111111-1111-4111-8111-111111111111",
+      topic: "t'; DROP TABLE outbox; --",
+      aggregateType: "a",
+      aggregateId: "1",
+      key: "k",
+      payload: { p: 1 },
+      headers: { h: "v" },
+      traceId: "tr",
+    });
+    expect(tx.calls).toHaveLength(0);
+    expect(tx.executeCalls).toHaveLength(1);
+    expect(tx.executeCalls[0]?.sql).toContain("INSERT INTO `outbox`");
+    expect(tx.executeCalls[0]?.values).toEqual([
+      "11111111-1111-4111-8111-111111111111",
+      "a",
+      "1",
+      "t'; DROP TABLE outbox; --",
+      "k",
+      '{"p":1}',
+      '{"h":"v"}',
+      "tr",
+    ]);
+  });
+
+  it("never passes undefined to execute() (mysql2 rejects it)", async () => {
+    const tx = new FakeExecQ();
+    const store = new MysqlStore({ pool: new FakePool() });
+    await store.enqueue(tx, {
+      topic: "t",
+      aggregateType: "a",
+      aggregateId: "1",
+      payload: undefined,
+    });
+    const values = tx.executeCalls[0]?.values ?? [];
+    expect(values).not.toContain(undefined);
+    expect(values[4]).toBeNull(); // key
+    expect(values[5]).toBeNull(); // payload: JSON.stringify(undefined)
+    expect(values[7]).toBeNull(); // trace_id
+  });
+
+  it("falls back to query() when the queryable has no execute()", async () => {
+    const tx = new FakeQ();
+    const store = new MysqlStore({ pool: new FakePool() });
+    await store.enqueue(tx, {
+      topic: "t",
+      aggregateType: "a",
+      aggregateId: "1",
+      payload: {},
+    });
+    expect(tx.calls).toHaveLength(1);
+    expect(tx.calls[0]?.sql).toContain("INSERT INTO `outbox`");
+  });
 });
+
+class FakeExecQ extends FakeQ {
+  executeCalls: { sql: string; values?: unknown[] }[] = [];
+  async execute(sql: string, values?: unknown[]): Promise<[unknown, unknown]> {
+    this.executeCalls.push({ sql, values });
+    return [this.responder(sql, values), undefined];
+  }
+}
 
 describe("MysqlStore constructor", () => {
   it("rejects an unsafe table identifier", () => {
