@@ -15,7 +15,7 @@
     "changeset": "changeset",
     "version": "changeset version",
     "release": "pnpm build && changeset publish",
-    "release:publish": "changeset publish || (sleep 330 && changeset publish)"
+    "release:publish": "node scripts/stage-publish.mjs"
   },
   "devDependencies": {
     "@changesets/cli": "^2.31.1",
