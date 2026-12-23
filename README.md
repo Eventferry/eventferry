@@ -979,4 +979,4 @@ Issues and pull requests are welcome. Before opening a PR, run `pnpm typecheck` 
 
 ## License
 
-[MIT](./LICENSE) © Samet GOKTEPE
+[MIT](./LICENSE) © Eventferry
