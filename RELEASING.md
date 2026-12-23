@@ -32,10 +32,11 @@ used to live here is no longer needed.
 
 ## Approving a release (staged publishing)
 
-release.yml never publishes directly. `scripts/stage-publish.mjs` runs
-`npm stage publish` for every public package whose `name@version` has no
-git tag yet, then pushes that tag. A staged version is invisible until a
-maintainer approves it with 2FA:
+release.yml never publishes directly. With `stagedPublishing: true` in
+`.changeset/config.json`, `changeset publish` runs `pnpm stage publish` for
+every public package whose version is not on npm yet; changesets/action then
+creates the git tag and the GitHub release. A staged version is invisible
+until a maintainer approves it with 2FA:
 
 - On npmjs.com: account settings → **Staged Packages**, review, then
   **Approve** (or select several versions and approve them as one batch).
@@ -50,10 +51,15 @@ Each package's trusted publisher on npmjs.com should allow only
 "Require two-factor authentication and disallow tokens". Without that,
 anything running in release.yml could still publish directly.
 
-If the workflow fails after staging a package but before pushing its tag,
-the next run fails on that package because the version already exists as
-staged. Push the tag by hand (`git tag <name>@<version> && git push origin
-<name>@<version>`) and re-run.
+Until you approve, every push to main tries to stage the same versions
+again; npm answers 409 and Changesets skips them. Two consequences:
+
+- Rejecting a staged version does not cancel it: the next push to main
+  tries to stage it again. Make that push the fix, with a changeset: while a
+  changeset is pending, release.yml only updates the version PR.
+- If the workflow fails after staging a package but before creating its tag,
+  later runs skip that package without tagging it. Push the tag by hand
+  (`git tag <name>@<version> <commit> && git push origin <name>@<version>`).
 
 ## How the config works
 
@@ -63,6 +69,7 @@ staged. Push the tag by hand (`git tag <name>@<version> && git push origin
 {
   "fixed": [],
   "linked": [],
+  "stagedPublishing": true,
   "updateInternalDependencies": "patch",
   "___experimentalUnsafeOptions_WILL_CHANGE_IN_PATCH": {
     "onlyUpdatePeerDependentsWhenOutOfRange": true
@@ -73,15 +80,20 @@ staged. Push the tag by hand (`git tag <name>@<version> && git push origin
 - `fixed: []` — packages are NOT locked to a single version. Each one
   evolves independently.
 - `linked: []` — no soft-linking either. Full independence.
+- `stagedPublishing: true` — `changeset publish` stages versions for 2FA
+  approval instead of publishing them (see above).
 - `updateInternalDependencies: "patch"` — when package A's version bumps,
   any sibling B that depends on A via `workspace:*` gets a **patch** bump
   reflecting the new dependency, never a major.
 - `onlyUpdatePeerDependentsWhenOutOfRange: true` — peer dependents are
   only bumped when the peer would otherwise fall out of the declared
-  range. Without this flag, **every** internal version bump cascades a
-  major to peer-dependents, which is the bug that produced our
-  `1.0.4 → 2.0.0`, `2.0.0 → 3.0.0`, `3.0.0 → 3.1.0 (after manual fix)`
-  history.
+  range. Without this flag, **every** internal version bump also bumps the
+  peer-dependents: a patch since Changesets v3, but a major in v2, which is
+  the bug that produced our `1.0.4 → 2.0.0`, `2.0.0 → 3.0.0`,
+  `3.0.0 → 3.1.0 (after manual fix)` history.
+
+Private packages (`@eventferry/integration`) are not versioned: that is the
+Changesets v3 default.
 
 ## How `@eventferry/*` packages reference each other
 

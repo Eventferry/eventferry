@@ -28,18 +28,6 @@ packages:
 #   vite    → 7.3.7, held on 7.x: vitest 4 also accepts 8, which a bare
 #             ">=" floor would jump to.
 #
-# NOT overridden:
-#   js-yaml (GHSA-h67p-54hq-rp68) — patched only in 4.2.0+, but the
-#     only consumer in our tree is @changesets/cli's transitive
-#     read-yaml-file@1.1.0, which calls the v3-only `yaml.safeLoad`
-#     API removed in v4. Forcing js-yaml@4 broke `changeset publish`
-#     in the release workflow with "Function yaml.safeLoad is removed
-#     in js-yaml 4. Use yaml.load instead". The alert touches a
-#     CI-only dev-time CLI (no production code path), so we dismiss
-#     it instead and wait for read-yaml-file / @manypkg upstreams to
-#     migrate. Re-add this override the moment the upstream chain
-#     stops pinning js-yaml@3.
-#
 # Deprecation overrides (no CVE, just noisy pnpm warnings):
 #   glob    → 10.5.0 deprecated; force ≥11        (archiver/testcontainers chain)
 overrides:

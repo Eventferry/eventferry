@@ -59,13 +59,6 @@ echo
 # Install changesets/cli isolated to the temp dir. --ignore-scripts because
 # we don't need the workspace deps to compile, only changesets to run.
 echo "▶ Installing @changesets/cli (isolated)…"
-node -e "
-const fs=require('fs');
-const p=JSON.parse(fs.readFileSync('package.json'));
-p.devDependencies=p.devDependencies||{};
-p.devDependencies['@changesets/cli']='^2.31.0';
-fs.writeFileSync('package.json',JSON.stringify(p,null,2));
-"
 npm i --ignore-scripts --silent --no-audit --no-fund --no-progress >/dev/null
 
 # Run the version computation.

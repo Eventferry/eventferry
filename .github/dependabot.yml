@@ -80,7 +80,8 @@ updates:
         patterns:
           - "actions/*"
     ignore:
-      # v2 needs Changesets CLI v3 and breaks release.yml while the repo is on
-      # CLI v2. Drop this rule together with the CLI upgrade.
+      # Each major of this action needs a matching @changesets/cli major, which
+      # the npm rule above ignores. Bump both by hand in one PR; the action
+      # alone breaks release.yml, and PR checks do not run it.
       - dependency-name: "changesets/action"
         update-types: ["version-update:semver-major"]
