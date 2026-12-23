@@ -3,7 +3,7 @@ import type {
   PublishableMessage,
   PublishResult,
 } from "@eventferry/core";
-import { classifyKafkajsError } from "./kafkajs-classifier.js";
+import { classifyKafkajsError, isSequenceError } from "./kafkajs-classifier.js";
 import { resolveTransactionalId } from "./transactional-id.js";
 import type {
   KafkaConnectionConfig,
@@ -114,6 +114,8 @@ export class KafkaJsDriver implements KafkaDriver {
   readonly transactional: boolean;
   private producer: KjsProducer | null = null;
   private connecting: Promise<void> | null = null;
+  // The current producer cannot send any more; the next send replaces it.
+  private stale = false;
   private readonly opts: KafkaJsDriverOptions;
 
   constructor(opts: KafkaJsDriverOptions) {
@@ -128,7 +130,7 @@ export class KafkaJsDriver implements KafkaDriver {
   }
 
   async connect(): Promise<void> {
-    if (this.producer) return; // a second producer would share (and fence) the txn id
+    if (this.producer && !this.stale) return; // a second producer would share (and fence) the txn id
     // Overlapping calls share one attempt for the same reason.
     this.connecting ??= this.openProducer().finally(() => {
       this.connecting = null;
@@ -137,6 +139,7 @@ export class KafkaJsDriver implements KafkaDriver {
   }
 
   private async openProducer(): Promise<void> {
+    await this.producer?.disconnect().catch(() => undefined); // a stale one
     const producer = await this.createProducer();
     try {
       await producer.connect();
@@ -145,6 +148,7 @@ export class KafkaJsDriver implements KafkaDriver {
       throw err;
     }
     this.producer = producer; // only once connected, so "not connected" stays truthful
+    this.stale = false;
   }
 
   /**
@@ -217,6 +221,7 @@ export class KafkaJsDriver implements KafkaDriver {
   async disconnect(): Promise<void> {
     const producer = this.producer;
     this.producer = null; // even if disconnect throws, the next connect() starts fresh
+    this.stale = false;
     await producer?.disconnect();
   }
 
@@ -237,7 +242,15 @@ export class KafkaJsDriver implements KafkaDriver {
   }
 
   async sendBatch(messages: PublishableMessage[]): Promise<PublishResult[]> {
-    if (!this.producer) throw new Error("KafkaJsDriver not connected");
+    if (this.stale) {
+      try {
+        await this.connect();
+      } catch (err) {
+        return failedResults(messages, err); // still stale: the next send tries again
+      }
+    }
+    const producer = this.producer;
+    if (!producer) throw new Error("KafkaJsDriver not connected");
     const topicMessages = groupByTopic(messages);
     const compression = KAFKAJS_CODEC[this.opts.compression ?? "none"];
     const batch = {
@@ -247,13 +260,14 @@ export class KafkaJsDriver implements KafkaDriver {
     };
 
     if (this.transactional) {
-      const txn = await this.producer.transaction();
+      const txn = await producer.transaction();
       try {
         await txn.sendBatch(batch);
         await txn.commit();
         return messages.map((m) => ({ recordId: m.recordId, ok: true }));
       } catch (err) {
         await txn.abort().catch(() => undefined);
+        this.markStaleIfUnusable(producer, err);
         const error = err instanceof Error ? err : new Error(String(err));
         // Notify the abort hook BEFORE returning failedResults. The hook is
         // best-effort: try/catch around it so a misbehaving hook can't make
@@ -268,11 +282,17 @@ export class KafkaJsDriver implements KafkaDriver {
     }
 
     try {
-      await this.producer.sendBatch(batch);
+      await producer.sendBatch(batch);
       return messages.map((m) => ({ recordId: m.recordId, ok: true }));
     } catch (err) {
+      this.markStaleIfUnusable(producer, err);
       return failedResults(messages, err);
     }
+  }
+
+  private markStaleIfUnusable(producer: KjsProducer, err: unknown): void {
+    // A concurrent send may already have replaced the producer that failed.
+    if (this.producer === producer && isSequenceError(err)) this.stale = true;
   }
 }
 

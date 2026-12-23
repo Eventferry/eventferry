@@ -21,7 +21,7 @@ class FakeProducer {
   txnSends: any[] = [];
   committed = 0;
   aborted = 0;
-  constructor(private readonly failOnSend = false) {}
+  constructor(private readonly failOnSend: boolean | Error = false) {}
 
   async connect() {
     this.connected = true;
@@ -30,14 +30,14 @@ class FakeProducer {
     this.connected = false;
   }
   async sendBatch(args: any) {
-    if (this.failOnSend) throw new Error("send failed");
+    if (this.failOnSend) throw this.failOnSend === true ? new Error("send failed") : this.failOnSend;
     this.sends.push(args);
   }
   async transaction() {
     const self = this;
     return {
       async sendBatch(args: any) {
-        if (self.failOnSend) throw new Error("txn send failed");
+        if (self.failOnSend) throw self.failOnSend === true ? new Error("txn send failed") : self.failOnSend;
         self.txnSends.push(args);
       },
       async commit() {
@@ -206,5 +206,96 @@ describe("KafkaJsDriver connect lifecycle", () => {
     const d = new CountingDriver(() => broken);
     await expect(d.connect()).rejects.toThrow("broker down");
     expect(disconnects).toBe(1);
+  });
+});
+
+describe("KafkaJsDriver producer replacement", () => {
+  /** A broker error as kafkajs raises it. */
+  const protocolError = (type: string, code: number) =>
+    Object.assign(new Error(type), {
+      name: "KafkaJSProtocolError",
+      type,
+      code,
+      retriable: false,
+    });
+
+  /** Hands out the given producers in order, one per connect. */
+  class SequenceDriver extends KafkaJsDriver {
+    created = 0;
+    constructor(private readonly producers: FakeProducer[], transactional: boolean) {
+      super({
+        brokers: ["x"],
+        ...(transactional ? { transactional, transactionalId: "order-service" } : {}),
+      });
+    }
+    protected override async createProducer() {
+      return this.producers[this.created++] as any;
+    }
+  }
+
+  it.each([
+    ["OUT_OF_ORDER_SEQUENCE_NUMBER", 45, true],
+    ["OUT_OF_ORDER_SEQUENCE_NUMBER", 45, false],
+    ["UNKNOWN_PRODUCER_ID", 59, true],
+    ["UNKNOWN_PRODUCER_ID", 59, false],
+  ])("%s (%i, transactional=%s): retriable, and the next send uses a new producer", async (type, code, transactional) => {
+    const broken = new FakeProducer(protocolError(type, code));
+    const fresh = new FakeProducer();
+    const d = new SequenceDriver([broken, fresh], transactional);
+    await d.connect();
+
+    const failed = await d.sendBatch([msg()]);
+    expect(failed[0]).toMatchObject({ ok: false, errorKind: "retriable" });
+    expect(d.created).toBe(1); // nothing is replaced until there is work to send
+
+    const retried = await d.sendBatch([msg()]);
+    expect(retried[0]?.ok).toBe(true);
+    expect(d.created).toBe(2);
+    expect(broken.connected).toBe(false);
+  });
+
+  it("keeps the producer after an ordinary failure", async () => {
+    const d = new SequenceDriver(
+      [new FakeProducer(protocolError("NOT_LEADER_FOR_PARTITION", 6))],
+      true,
+    );
+    await d.connect();
+    await d.sendBatch([msg()]);
+    await d.sendBatch([msg()]);
+    expect(d.created).toBe(1);
+  });
+
+  it("reports a failed replacement as failed sends and tries again on the next one", async () => {
+    const unreachable = new FakeProducer();
+    unreachable.connect = async () => {
+      throw new Error("broker down");
+    };
+    const d = new SequenceDriver(
+      [
+        new FakeProducer(protocolError("UNKNOWN_PRODUCER_ID", 59)),
+        unreachable,
+        new FakeProducer(),
+      ],
+      true,
+    );
+    await d.connect();
+    await d.sendBatch([msg()]);
+
+    const down = await d.sendBatch([msg()]);
+    expect(down[0]).toMatchObject({ ok: false, errorKind: "retriable" });
+    expect(down[0]?.error?.message).toBe("broker down");
+    expect((await d.sendBatch([msg()]))[0]?.ok).toBe(true);
+  });
+
+  it("disconnect() after a sequence error does not reopen a producer", async () => {
+    const d = new SequenceDriver(
+      [new FakeProducer(protocolError("UNKNOWN_PRODUCER_ID", 59)), new FakeProducer()],
+      true,
+    );
+    await d.connect();
+    await d.sendBatch([msg()]);
+    await d.disconnect();
+    await expect(d.sendBatch([msg()])).rejects.toThrow(/not connected/);
+    expect(d.created).toBe(1);
   });
 });

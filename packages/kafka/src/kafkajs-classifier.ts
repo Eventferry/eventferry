@@ -58,6 +58,15 @@ export function classifyKafkajsError(err: unknown): PublishErrorKind {
   return "retriable";
 }
 
+/**
+ * OUT_OF_ORDER_SEQUENCE_NUMBER / UNKNOWN_PRODUCER_ID: kafkajs never re-reads
+ * its producer id, so this producer keeps failing until it is replaced.
+ */
+export function isSequenceError(err: unknown): boolean {
+  const code = (err as { code?: number } | null | undefined)?.code;
+  return code === 45 || code === 59;
+}
+
 const RETRIABLE_NAMES = new Set<string>([
   "KafkaJSConnectionError",
   "KafkaJSConnectionClosedError",
@@ -86,6 +95,10 @@ const RETRIABLE_TYPES = new Set<string>([
   "BROKER_NOT_AVAILABLE",
   "COORDINATOR_LOAD_IN_PROGRESS",
   "COORDINATOR_NOT_AVAILABLE",
+  // The producer lost its sequence state, not its identity: the records are
+  // fine and a new producer sends them (see isSequenceError).
+  "OUT_OF_ORDER_SEQUENCE_NUMBER",
+  "UNKNOWN_PRODUCER_ID",
 ]);
 
 const POISON_TYPES = new Set<string>([
@@ -99,14 +112,12 @@ const POISON_TYPES = new Set<string>([
   "INVALID_TOPIC_EXCEPTION",
 ]);
 
-// Producer identity/epoch state: re-initialising the producer (the
-// publisher's fence recovery) is the cure, not retrying the same producer.
+// The broker took this producer's identity away. The relay stops on these,
+// so only list errors that mean exactly that.
 const FENCED_TYPES = new Set<string>([
   "INVALID_PRODUCER_EPOCH",
   "PRODUCER_FENCED",
   "TRANSACTION_COORDINATOR_FENCED",
-  "OUT_OF_ORDER_SEQUENCE_NUMBER",
-  "UNKNOWN_PRODUCER_ID",
 ]);
 
 const FATAL_TYPES = new Set<string>([
@@ -133,12 +144,12 @@ const CODE_TO_KIND: ReadonlyMap<number, PublishErrorKind> = new Map([
   [19, "retriable"], // NOT_ENOUGH_REPLICAS
   [29, "fatal"], // TOPIC_AUTHORIZATION_FAILED
   [31, "fatal"], // CLUSTER_AUTHORIZATION_FAILED
-  [45, "fenced"], // OUT_OF_ORDER_SEQUENCE_NUMBER
+  [45, "retriable"], // OUT_OF_ORDER_SEQUENCE_NUMBER
   [47, "fenced"], // INVALID_PRODUCER_EPOCH — retryable once via publisher reconnect
   [48, "fatal"], // INVALID_TXN_STATE
   [52, "fenced"], // TRANSACTION_COORDINATOR_FENCED
   [58, "fatal"], // SASL_AUTHENTICATION_FAILED
-  [59, "fenced"], // UNKNOWN_PRODUCER_ID
+  [59, "retriable"], // UNKNOWN_PRODUCER_ID
   [74, "retriable"], // FENCED_LEADER_EPOCH
   [76, "poison"], // UNSUPPORTED_COMPRESSION_TYPE
   [87, "poison"], // INVALID_RECORD
