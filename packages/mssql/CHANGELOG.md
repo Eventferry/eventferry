@@ -1,5 +1,12 @@
 # @eventferry/mssql
 
+## 1.2.7
+
+### Patch Changes
+
+- Updated dependencies [2470321]
+  - @eventferry/core@3.5.0
+
 ## 1.2.6
 
 ### Patch Changes

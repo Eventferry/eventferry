@@ -1,5 +1,12 @@
 # @eventferry/schema-registry
 
+## 3.4.4
+
+### Patch Changes
+
+- Updated dependencies [2470321]
+  - @eventferry/core@3.5.0
+
 ## 3.4.3
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @eventferry/nestjs
 
+## 0.1.3
+
+### Patch Changes
+
+- Updated dependencies [2470321]
+  - @eventferry/core@3.5.0
+
 ## 0.1.2
 
 ### Patch Changes
