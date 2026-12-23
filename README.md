@@ -538,7 +538,13 @@ acts on it:
 | `quota` | the broker is throttling the client | retry with backoff × `quotaMultiplier` (5) |
 | `fatal` | authentication failure, ACL denied | DLQ + `dead` immediately |
 | `poison` | oversized record, payload that cannot be serialized | DLQ + `dead` immediately |
-| `fenced` | another producer took the same `transactionalId` | DLQ + `dead`, unless the publisher recovers first (`autoRecoverFromFence`) |
+| `fenced` | another producer took the same `transactionalId` | requeue **without** using up an attempt, then **stop the relay** and call `onError`, unless the publisher recovers first (`autoRecoverFromFence`) |
+
+> [!IMPORTANT]
+> A fenced relay stops itself. `start()` resolved long ago, so the error log and `hooks.onError`
+> are the only places that tell you. Check for `ProducerFencedError` in `onError` and exit the
+> process (or alert), as in the [observability example](#observability). No records are lost: they
+> go back to the outbox for the next relay.
 
 ```ts
 new Relay({
@@ -671,7 +677,11 @@ new Relay({
     onPublished: () => metrics.increment("outbox.published"),
     onFailed: (record, err, willRetry) => metrics.increment("outbox.failed", { willRetry }),
     onDead: (record, err) => alert(`outbox record ${record.id} is dead: ${err.message}`),
-    onError: (err) => logger.error("relay loop error", { err }),
+    onError: (err) => {
+      logger.error("relay error", { err });
+      // The relay has stopped: exit so the supervisor starts a fresh one.
+      if (err instanceof ProducerFencedError) process.exit(1); // from @eventferry/core
+    },
   },
 });
 ```

@@ -34,6 +34,7 @@ Tick before traffic hits the relay in production.
 - [ ] DLQ topics provisioned (same partition count and retention as the source — DLQ traffic is usually < 0.01% of source, but you want headroom for incidents).
 - [ ] (Transactional) `transactionalId` derived from per-instance runtime context. See [Transactions and EOS](/transactions-and-eos) for the multi-instance rules.
 - [ ] (Transactional) `autoRecoverFromFence` decision matches your instance count. Single instance → safe to enable. Multiple instances → leave off.
+- [ ] (Transactional) The relay's `onError` hook handles `ProducerFencedError` by exiting the process or alerting. A fenced relay stops itself while the process keeps running.
 
 ### Observability
 
@@ -148,7 +149,7 @@ Minimum signal set every production deployment should have:
 | Stuck rows | Rows in `processing` (`status = 1`) with an old `claimed_at` | Any non-zero baseline (a relay crashed or `claimTimeoutMs` is too low) |
 | DLQ rate | `onDead` hook count | Rate of change |
 | Publish failures | `onFailed` hook count | Sustained increase |
-| Relay errors | `onError` relay hook | Sustained > 0 |
+| Relay errors | `onError` relay hook | Sustained > 0; page on any `ProducerFencedError`, the relay has stopped |
 | Producer fence rate | `onProducerFenced` publisher hook | Any non-zero: investigate `transactionalId` collisions |
 
 ### Alerting recipes
@@ -202,10 +203,10 @@ Container orchestrators usually send `SIGTERM`, wait `terminationGracePeriodSeco
 | Symptom | Likely cause | Response |
 |---|---|---|
 | Outbox depth growing, publish rate steady | Broker outage upstream | Check broker logs; relays will catch up when broker recovers. |
-| Outbox depth growing, no publishes happening | Relay crashed without restart | Check process supervisor; restart the relay. |
+| Outbox depth growing, no publishes happening | Relay crashed without restart, or stopped after a producer fence | Look for `relay stopped: producer fenced` in the log. Check process supervisor; restart the relay. |
 | Steady DLQ flow | Misconfigured topic, auth issue, or schema mismatch | Triage by `dlq-error-class`. See [Dead-Letter Queue](/dead-letter-queue). |
 | Same row reclaimed and republished repeatedly | Slow batch publish > `claimTimeoutMs` | Increase `claimTimeoutMs` or reduce `batchSize`. |
-| Producer fences in a loop | Two instances with same `transactionalId` | Make `transactionalId` unique per instance. See [Transactions and EOS](/transactions-and-eos). |
+| Relays stop with `ProducerFencedError` | Two instances with same `transactionalId` | Make `transactionalId` unique per instance. See [Transactions and EOS](/transactions-and-eos). |
 | `validateTopicsOnConnect` fails after deploy | Topic not provisioned, name typo | Either provision the topic (Terraform) or fix the relay config. |
 
 ---

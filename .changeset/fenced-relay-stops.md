@@ -19,4 +19,6 @@ What to change:
 - If you watched `onDead` or the DLQ for fences, watch `onError` instead.
 - `relay.tick()` rejects with `ProducerFencedError` after it has put the records back.
 
+Tested with the kafkajs driver against Kafka and Redpanda. The confluent driver reports the same `fenced` kind, but the takeover has not been tested with it.
+
 `stop()` calls that overlap now share one teardown, so awaiting `stop()` in a shutdown handler is safe while the relay is stopping itself.

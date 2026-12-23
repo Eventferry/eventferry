@@ -129,7 +129,7 @@ Transitions:
 - `processing` becomes `done` when the broker acknowledges, or `failed` when the publish fails and a retry is scheduled.
 - `failed` becomes `processing` again once the retry is due.
 - `processing` rows whose relay died are claimable again after `claimTimeoutMs`.
-- `processing` or `failed` becomes `dead` when retries are exhausted or the error is terminal (`fatal`, `poison`, `fenced`).
+- `processing` or `failed` becomes `dead` when retries are exhausted or the error is terminal (`fatal`, `poison`).
 - `done` rows are removed later by `purgeDone` (you schedule it; `dead` rows are left in place).
 
 Status codes are integers in the database (`pending=0, processing=1, done=2, failed=3, dead=4`); the TypeScript layer maps them to string literals.

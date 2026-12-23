@@ -20,10 +20,10 @@ type PublishErrorKind =
   | "poison" // record-level rejection: DLQ + dead
   | "backpressure" // requeue WITHOUT counting an attempt
   | "quota" // retry with a longer backoff
-  | "fenced"; // producer epoch fenced: DLQ + dead (after the publisher's own recovery, if enabled)
+  | "fenced"; // producer epoch fenced: requeue WITHOUT counting an attempt, then the relay stops
 ```
 
-The relay reads `errorKind` to decide between retry, requeue and dead-letter. If the publisher does not classify an error, or a custom publisher leaves `errorKind` unset, the relay treats it as `"retriable"`. The bias is deliberate: at worst you retry an error that should have been skipped.
+The relay reads `errorKind` to decide between retry, requeue, dead-letter and stopping. If the publisher does not classify an error, or a custom publisher leaves `errorKind` unset, the relay treats it as `"retriable"`. The bias is deliberate: at worst you retry an error that should have been skipped.
 
 ---
 
@@ -36,7 +36,7 @@ The relay reads `errorKind` to decide between retry, requeue and dead-letter. If
 | `backpressure` | **no** | `backpressureDelayMs` (default 1000) | never (requeued indefinitely) |
 | `fatal` | yes (terminal) | none | immediately |
 | `poison` | yes (terminal) | none | immediately |
-| `fenced` | yes (terminal) | none | immediately |
+| `fenced` | **no** | none; the relay stops | never (requeued for the next relay) |
 
 "DLQ" here means: a copy is published to `dlq.topic` if one is configured, and the row becomes `dead` either way. See [Dead-letter queues](/dead-letter-queue).
 
@@ -69,7 +69,11 @@ The broker is throttling the producer (`THROTTLING_QUOTA_EXCEEDED`). Retrying at
 
 ### `fenced`
 
-The broker fenced the producer epoch (`PRODUCER_FENCED`, `INVALID_PRODUCER_EPOCH` and related). It is split out of `fatal` because some fences are transient (broker restart, partition recovery). With `autoRecoverFromFence: true` on `KafkaPublisher`, the publisher reconnects and re-sends the batch once before giving up. A `fenced` result that still reaches the relay is terminal, handled exactly like `fatal`. See [Transactions and EOS](/transactions-and-eos).
+The broker fenced the producer epoch (`PRODUCER_FENCED`, `INVALID_PRODUCER_EPOCH` and related). It is split out of `fatal` because some fences are transient (broker restart, partition recovery). With `autoRecoverFromFence: true` on `KafkaPublisher`, the publisher reconnects and re-sends the batch once before giving up.
+
+The records are healthy, so a `fenced` result that still reaches the relay never dead-letters them. The relay requeues them with `attempts` unchanged, logs `relay stopped: producer fenced`, calls `onError` with a `ProducerFencedError` and **stops**: polling on with a producer the broker rejects would only fail more records. See [Transactions and EOS](/transactions-and-eos#the-relay-stops-when-it-is-fenced) for how to handle it.
+
+`OUT_OF_ORDER_SEQUENCE_NUMBER` and `UNKNOWN_PRODUCER_ID` are `retriable`, not `fenced`: the producer lost its sequence state, not its identity.
 
 ---
 
@@ -143,7 +147,9 @@ Publish attempt fails
         |
         |-- backpressure --------> requeue: attempts unchanged, retry after backpressureDelayMs
         |
-        '-- fatal / poison / fenced -> DLQ copy (if configured), then status dead
+        |-- fenced --------------> requeue: attempts unchanged, then the relay stops (onError)
+        |
+        '-- fatal / poison ------> DLQ copy (if configured), then status dead
 ```
 
 If the DLQ publish itself fails, the row is not dropped: it goes back to `failed` and is retried after `maxMs`.

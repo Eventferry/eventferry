@@ -36,6 +36,9 @@ import {
   type OutboxProducer,
   OutboxValidationError,
 
+  // Passed to onError when Kafka fenced the producer and the relay stopped
+  ProducerFencedError,
+
   // Types
   type OutboxRecord,
   type OutboxMessageInput,
@@ -62,6 +65,7 @@ import {
 | `Relay` + retry / DLQ config | [Core Concepts](/transactional-outbox-nodejs), [Reliability and Error Handling](/reliability-and-error-handling), [Dead-Letter Queue](/dead-letter-queue) |
 | `defineOutbox`, `OutboxValidationError` | [Type-Safe Events](/type-safe-events) |
 | `PublishErrorKind` taxonomy | [Reliability and Error Handling](/reliability-and-error-handling) |
+| `ProducerFencedError` | [Transactions and EOS](/transactions-and-eos) |
 
 ---
 
@@ -411,7 +415,7 @@ type PublishErrorKind =
   | "poison"         // record-level rejection, DLQ immediately
   | "backpressure"   // requeue without attempts++
   | "quota"          // retry with quotaMultiplier × backoff
-  | "fenced";        // producer epoch fenced, DLQ immediately
+  | "fenced";        // producer epoch fenced: requeue without attempts++, then the relay stops
 ```
 
 Full mapping table → [Reliability and Error Handling](/reliability-and-error-handling).

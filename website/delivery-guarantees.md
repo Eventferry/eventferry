@@ -82,7 +82,8 @@ Every failed publish carries an `errorKind`. The relay reads it to decide whethe
 - `retriable`: backoff and retry until `maxAttempts`
 - `backpressure`: requeue without consuming a retry attempt
 - `quota`: retry with the backoff multiplied by `quotaMultiplier` (default 5)
-- `fatal`, `poison`, `fenced`: no retry, straight to the DLQ and `dead`
+- `fatal`, `poison`: no retry, straight to the DLQ and `dead`
+- `fenced`: requeue without consuming a retry attempt, then the relay stops and calls `onError`
 
 **Failure mode:** publishing keeps failing past `maxAttempts`. The row becomes `dead` and, if a DLQ topic is configured, a copy is published there. The committed database write is untouched. If the DLQ publish itself fails, the row goes back to `failed` and is retried later; it is never dropped. See [Dead-letter queues](/dead-letter-queue).
 
@@ -189,7 +190,7 @@ Kafka's transactional producer plus `read_committed` consumers gives exactly-onc
 | `acks` (`KafkaPublisher`) | `-1` | All in-sync replicas. `acks: 1` weakens to leader-only; `acks: 0` breaks the contract. |
 | `idempotent` (`KafkaPublisher`) | `true` | Broker-side dedup of producer retries. |
 | `transactional` (`KafkaPublisher`) | `false` | Opt-in atomic batches on the broker. |
-| `autoRecoverFromFence` (`KafkaPublisher`) | `false` | Opt-in single reconnect and retry after a producer fence. |
+| `autoRecoverFromFence` (`KafkaPublisher`) | `false` | Opt-in single reconnect and retry after a producer fence. Without it, a fence stops the relay. |
 | `retry.maxAttempts` (`Relay`) | `5` | Total publish attempts before a row becomes `dead`. |
 | `batchSize` (`Relay`) | `100` | Rows claimed and published per cycle. |
 | `pollIntervalMs` (`Relay`) | `200` | Idle wait between polls; a waker can cut it short. |

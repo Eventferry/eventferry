@@ -79,6 +79,9 @@ npm i @eventferry/kafka@latest
 
 No code change should be required. Read the `CHANGELOG.md` for new options worth enabling.
 
+> [!IMPORTANT]
+> One exception, if you use `transactional: true`: from `@eventferry/core` 3.5 a relay whose producer is fenced stops itself instead of dead-lettering its records. Handle `ProducerFencedError` in `onError` when you upgrade. See [Transactions and EOS](/transactions-and-eos#the-relay-stops-when-it-is-fenced).
+
 ### Crossing a major: read the release notes
 
 A major bump signals a breaking change, such as a renamed option, a changed default or a removed deprecated path. The changelog for that release spells out the migration step.

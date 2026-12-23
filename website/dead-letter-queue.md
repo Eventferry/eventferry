@@ -15,10 +15,9 @@ The relay dead-letters a record when it will not be retried again:
 
 1. **`errorKind: "fatal"`**: authentication or authorization denied. Retrying cannot help.
 2. **`errorKind: "poison"`**: the record itself is rejected (`MESSAGE_TOO_LARGE`, `CORRUPT_MESSAGE`, ...). A record the configured serializer cannot encode is also treated as poison; its DLQ copy is serialized as plain JSON.
-3. **`errorKind: "fenced"`**: the producer was fenced and, if enabled, the publisher's own recovery did not fix it.
-4. **Retry budget exhausted**: the attempt count reached `retry.maxAttempts` (default 5).
+3. **Retry budget exhausted**: the attempt count reached `retry.maxAttempts` (default 5).
 
-`retriable`, `quota` and `backpressure` failures are retried first; see [Retries, backoff and Kafka error handling](/reliability-and-error-handling).
+`retriable`, `quota` and `backpressure` failures are retried first; see [Retries, backoff and Kafka error handling](/reliability-and-error-handling). A `fenced` producer never dead-letters records: they go back to the outbox and the relay stops.
 
 Whatever the trigger, the row ends as `dead`. If `dlq.topic` is set and the publisher supports `publishToDlq` (`KafkaPublisher` does), a copy is published to that topic first. Without a DLQ topic the row is simply parked as `dead` in the outbox table. Dead rows are never reclaimed, and `purgeDone` deletes only `done` rows, so clean up `dead` rows yourself once you have dealt with them.
 
