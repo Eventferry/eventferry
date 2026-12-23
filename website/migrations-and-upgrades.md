@@ -108,7 +108,7 @@ pnpm changeset
 This writes a markdown file under `.changeset/`. The release workflow on `main` then:
 
 1. Sees the changeset and opens or updates a `Version Packages` PR, which bumps versions and writes each package's `CHANGELOG.md`.
-2. On merging that PR, runs `pnpm changeset publish`, which publishes the packages to npm using OIDC trusted publishing with build provenance (no long-lived npm token).
+2. On merging that PR, runs `pnpm changeset publish`, which stages the packages on npm using OIDC trusted publishing with build provenance (no long-lived npm token). They become public once a maintainer approves them with 2FA.
 
 Versions are independent: a changeset for `@eventferry/kafka` bumps that package and the packages that depend on it, not the whole repo. `@eventferry/all` is a meta-package that re-exports the inner packages, so it moves when they do.
 

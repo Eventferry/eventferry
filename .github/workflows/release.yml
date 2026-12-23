@@ -49,9 +49,6 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          registry-url: "https://registry.npmjs.org"
-      # `npm stage publish` needs npm >= 11.15; Node 22 ships npm 10.
-      - run: npm install -g npm@11.21.3
       # Only the Changesets CLI is needed here; no build, so no lifecycle scripts.
       - run: pnpm install --frozen-lockfile --ignore-scripts
       # Restores packages/<name>/dist from the build job (paths are relative to packages/).
@@ -64,16 +61,15 @@ jobs:
       #  • If changesets exist  → opens/updates a "Version Packages" PR (bumps + CHANGELOGs).
       #  • If versions are already bumped (that PR merged, no changesets left)
       #    → stages the new versions on npm via OIDC Trusted Publishing, with
-      #    build provenance (scripts/stage-publish.mjs). They go public only
-      #    after a maintainer approves them with 2FA on npmjs.com.
+      #    build provenance (`stagedPublishing` in .changeset/config.json). They
+      #    go public only after a maintainer approves them with 2FA on npmjs.com.
       - name: Version packages or publish to npm
-        # v2 requires Changesets CLI v3; this repo is on @changesets/cli v2.
+        # Action v2 only works with Changesets CLI v3: bump their majors together.
         uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
         with:
-          version: pnpm changeset version
-          publish: pnpm release:publish
-          commit: "chore: version packages"
-          title: "chore: version packages"
+          version-script: pnpm changeset version
+          publish-script: pnpm changeset publish
+          commit-message: "chore: version packages"
+          pr-title: "chore: version packages"
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_CONFIG_PROVENANCE: "true"
+          PNPM_CONFIG_PROVENANCE: "true" # pnpm ignores NPM_CONFIG_PROVENANCE

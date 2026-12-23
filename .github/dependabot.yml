@@ -79,3 +79,9 @@ updates:
       actions:
         patterns:
           - "actions/*"
+    ignore:
+      # Each major of this action needs a matching @changesets/cli major, which
+      # the npm rule above ignores. Bump both by hand in one PR; the action
+      # alone breaks release.yml, and PR checks do not run it.
+      - dependency-name: "changesets/action"
+        update-types: ["version-update:semver-major"]
