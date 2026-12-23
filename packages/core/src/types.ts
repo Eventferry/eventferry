@@ -126,12 +126,12 @@ export interface PublishableMessage {
  * - `fenced` — the broker fenced this producer epoch
  *   (`PRODUCER_FENCED` / `INVALID_PRODUCER_EPOCH`). Usually caused by
  *   another instance taking the same `transactionalId`, but ALSO fired
- *   on transient broker restart / network partition recovery. Distinct
- *   from `fatal` because the `KafkaPublisher` can transparently
- *   `disconnect + connect + initTransactions` once before falling back
- *   to fatal (`autoRecoverFromFence: true` on the publisher, default
- *   `false` to keep multi-instance behavior surprise-free). A fenced result
- *   that reaches the relay is terminal, handled exactly like `fatal`.
+ *   on transient broker restart / network partition recovery. The records
+ *   are healthy: the relay requeues them without counting an attempt, then
+ *   STOPS and reports a `ProducerFencedError` through its error log and
+ *   {@link RelayHooks.onError}. With `autoRecoverFromFence: true` the
+ *   `KafkaPublisher` first tries one `disconnect + connect +
+ *   initTransactions`, so only a fence that survives it stops the relay.
  */
 export type PublishErrorKind =
   | "retriable"
@@ -195,10 +195,9 @@ export interface OutboxStore {
 
   /**
    * Re-queue a record back to `failed` with the given `retryAt` **WITHOUT
-   * incrementing attempts**. Used by the relay for backpressure handling —
-   * a client-side queue-full failure is a "slow down" signal, not a
-   * record-specific failure, and counting it as a retry would burn the
-   * attempt budget unfairly.
+   * incrementing attempts**. Used by the relay for backpressure and producer
+   * fences — both are about the producer, not a record-specific failure, and
+   * counting them as a retry would burn the attempt budget unfairly.
    *
    * Optional: stores that don't implement this fall back to `markFailed`
    * (which increments attempts, with the caveat documented above).
@@ -317,5 +316,11 @@ export interface RelayHooks {
   onPublished?(result: PublishResult): void;
   onFailed?(record: OutboxRecord, error: Error, willRetry: boolean): void;
   onDead?(record: OutboxRecord, error: Error): void;
+  /**
+   * A cycle failed. The relay keeps polling, with one exception: on a
+   * `ProducerFencedError` it has stopped itself. `start()` resolved long ago,
+   * so this hook (and the error log) is the only place that tells you; exit
+   * the process here if a supervisor should restart it.
+   */
   onError?(error: Error): void;
 }

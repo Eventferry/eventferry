@@ -1,4 +1,5 @@
 import { computeBackoff } from "./backoff.js";
+import { ProducerFencedError } from "./errors.js";
 import { buildPublishable } from "./publishable.js";
 import { ConsoleLogger, JsonSerializer } from "./serializer.js";
 import type {
@@ -36,11 +37,9 @@ export interface RelayOptions {
 }
 
 // Retrying cannot help these: the producer or the record itself is broken.
-// A fenced result only reaches the relay after the publisher's own recovery.
 const TERMINAL_KINDS: ReadonlySet<PublishErrorKind | undefined> = new Set([
   "fatal",
   "poison",
-  "fenced",
 ]);
 
 // A record the configured serializer rejects still reaches the DLQ as raw JSON.
@@ -82,6 +81,7 @@ export class Relay {
   private stopping = false;
   private loopPromise: Promise<void> | null = null;
   private startPromise: Promise<void> | null = null;
+  private stopPromise: Promise<void> | null = null;
 
   // Interruptible idle wait: `signal()` wakes a pending wait (or marks one
   // pending if none is in flight, so a wake can't be lost between cycles).
@@ -156,6 +156,14 @@ export class Relay {
    */
   async stop(): Promise<void> {
     if (!this.running) return;
+    // Overlapping calls (a fenced relay stops itself) share one teardown.
+    this.stopPromise ??= this.doStop().finally(() => {
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
+  }
+
+  private async doStop(): Promise<void> {
     this.stopping = true;
     await this.startPromise?.catch(() => undefined); // let an in-flight start() settle
     if (!this.running) return; // that start() failed and already cleaned up
@@ -192,6 +200,10 @@ export class Relay {
         }
       } catch (err) {
         const error = toError(err);
+        if (error instanceof ProducerFencedError) {
+          this.stopFenced(error);
+          return;
+        }
         this.log.error("relay loop error", { error: error.message });
         this.safeHook("onError", () => this.hooks.onError?.(error));
         await this.waitForWork(this.pollIntervalMs);
@@ -199,9 +211,23 @@ export class Relay {
     }
   }
 
+  /** Another producer owns our identity now: polling on would only fail more batches. */
+  private stopFenced(error: ProducerFencedError): void {
+    this.log.error("relay stopped: producer fenced", { error: error.message });
+    // Not awaited: stop() waits for the loop that is calling this.
+    this.stop().catch((err: unknown) =>
+      this.log.warn("teardown after a producer fence threw", {
+        error: toError(err).message,
+      }),
+    );
+    this.safeHook("onError", () => this.hooks.onError?.(error));
+  }
+
   /**
    * Run a single claim+publish cycle. Returns number of records processed.
-   * Exposed for tests / manual single-shot draining.
+   * Exposed for tests / manual single-shot draining. Rejects with
+   * {@link ProducerFencedError} when the broker fenced the producer; the
+   * fenced records are back in the outbox by then.
    */
   async tick(): Promise<number> {
     const batch = await this.store.claimBatch(this.batchSize);
@@ -240,6 +266,12 @@ export class Relay {
       );
     }
 
+    const fenced = results.find((r) => !r.ok && r.errorKind === "fenced");
+    if (fenced) {
+      throw new ProducerFencedError(
+        fenced.error ?? new Error("unknown publish error"),
+      );
+    }
     return batch.length;
   }
 
@@ -248,12 +280,13 @@ export class Relay {
     error: Error,
     errorKind?: PublishErrorKind,
   ): Promise<void> {
-    // Backpressure: client-side producer queue is full. Re-queue the record
-    // with a brief delay; do NOT increment attempts (this isn't the record's
-    // fault, the producer is just full). Stores without `requeue` fall back
-    // to markFailed, accepting the attempt-counter hit.
-    if (errorKind === "backpressure") {
-      await this.requeueForBackpressure(record, error);
+    // Not the record's fault, so do NOT increment attempts. Backpressure (the
+    // client-side producer queue is full) waits briefly; a fenced record is due
+    // at once, for whichever instance owns the producer identity now.
+    if (errorKind === "backpressure" || errorKind === "fenced") {
+      const delay =
+        errorKind === "fenced" ? 0 : this.retry.backpressureDelayMs ?? 1000;
+      await this.requeueUncounted(record, error, errorKind, delay);
       return;
     }
 
@@ -281,17 +314,18 @@ export class Relay {
     await this.markTerminal(record, error);
   }
 
-  private async requeueForBackpressure(
+  private async requeueUncounted(
     record: OutboxRecord,
     error: Error,
+    errorKind: PublishErrorKind,
+    delay: number,
   ): Promise<void> {
-    const delay = this.retry.backpressureDelayMs ?? 1000;
     const retryAt = new Date(Date.now() + delay);
     this.safeHook("onFailed", () => this.hooks.onFailed?.(record, error, true));
-    this.log.warn("publish backpressure — requeueing without bumping attempts", {
+    this.log.warn(`publish ${errorKind} — requeueing without bumping attempts`, {
       recordId: record.id,
       retryAt: retryAt.toISOString(),
-      errorKind: "backpressure",
+      errorKind,
       error: error.message,
     });
     if (this.store.requeue) {

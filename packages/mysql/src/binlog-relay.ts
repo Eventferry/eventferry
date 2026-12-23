@@ -2,6 +2,7 @@ import {
   buildPublishable,
   ConsoleLogger,
   JsonSerializer,
+  ProducerFencedError,
   Relay,
 } from "@eventferry/core";
 import type {
@@ -134,6 +135,10 @@ export interface MysqlBinlogRelayOptions {
  * `pending` until a polling pass drains them. Ordering is best-effort per aggregate — a
  * retried failure lands after later same-aggregate rows; use the polling
  * relay (default `Relay` + `MysqlStore`) when strict ordering matters.
+ *
+ * When Kafka fences the producer the relay requeues the rows in hand without
+ * counting an attempt, stops itself, and reports a `ProducerFencedError`
+ * through its error log and `hooks.onError`.
  */
 export class MysqlBinlogRelay {
   private readonly store: OutboxStore;
@@ -150,6 +155,8 @@ export class MysqlBinlogRelay {
   private buffer: DecodedInsert[] = [];
   private tail: Promise<void> = Promise.resolve();
   private running = false;
+  private stopPromise: Promise<void> | null = null;
+  private fenced: ProducerFencedError | null = null;
   private stopController = new AbortController();
   /** First demotion retry delay; doubles up to 30s. Overridable by tests. */
   protected readonly demoteRetryBaseMs: number = 1000;
@@ -171,7 +178,17 @@ export class MysqlBinlogRelay {
       dlq: opts.dlq,
       serializer: this.serializer,
       logger: opts.logger,
-      hooks: opts.hooks,
+      // The retry loop shares our producer: when it is fenced, so are we.
+      hooks: {
+        onBatchClaimed: (count) => this.hooks.onBatchClaimed?.(count),
+        onPublished: (result) => this.hooks.onPublished?.(result),
+        onFailed: (...args) => this.hooks.onFailed?.(...args),
+        onDead: (...args) => this.hooks.onDead?.(...args),
+        onError: (error) =>
+          error instanceof ProducerFencedError
+            ? this.stopFenced(error)
+            : this.hooks.onError?.(error),
+      } satisfies Required<RelayHooks>,
       pollIntervalMs: opts.failedPollIntervalMs ?? 5000,
     });
   }
@@ -179,6 +196,7 @@ export class MysqlBinlogRelay {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
+    this.fenced = null;
     this.stopController = new AbortController();
     await this.retryRelay.start();
     this.stream = this.createBinlogStream();
@@ -197,6 +215,7 @@ export class MysqlBinlogRelay {
         this.safeHook(() => this.hooks.onError?.(err));
       },
     });
+    if (!this.running) await this.stream.stop(); // fenced while the stream was opening
     this.log.info("mysql binlog relay started", {
       database: this.binlog.database,
       table: this.binlog.table ?? "outbox",
@@ -204,13 +223,43 @@ export class MysqlBinlogRelay {
   }
 
   async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise; // share the teardown in progress
     if (!this.running) return;
+    this.stopPromise = this.doStop().finally(() => {
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
+  }
+
+  private async doStop(): Promise<void> {
     this.running = false;
     this.stopController.abort(); // cut short a demotion retry wait
-    await this.stream?.stop();
-    await this.tail;
-    await this.retryRelay.stop();
+    try {
+      await this.stream?.stop();
+      await this.tail;
+    } finally {
+      await this.retryRelay.stop();
+    }
     this.log.info("mysql binlog relay stopped");
+  }
+
+  /**
+   * Another producer owns our identity now: publishing on would only fail more
+   * batches. The stream and the retry loop can both get here; report it once.
+   */
+  private stopFenced(error: ProducerFencedError): void {
+    if (this.fenced) return;
+    this.fenced = error;
+    this.log.error("mysql binlog relay stopped: producer fenced", {
+      error: error.message,
+    });
+    // Not awaited: stop() waits for the batch or retry loop that is calling this.
+    this.stop().catch((err: unknown) =>
+      this.log.warn("teardown after a producer fence threw", {
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    this.safeHook(() => this.hooks.onError?.(error));
   }
 
   /** Build the binlog stream. Overridable as a test seam. */
@@ -223,6 +272,7 @@ export class MysqlBinlogRelay {
     position: BinlogPosition,
   ): Promise<void> {
     try {
+      if (this.fenced) throw this.fenced; // queued behind the fenced batch
       for (let i = 0; i < batch.length; i += this.batchSize) {
         await this.publishChunk(batch.slice(i, i + this.batchSize));
       }
@@ -232,10 +282,14 @@ export class MysqlBinlogRelay {
       // this commit: hand its rows to the retry loop instead. Rows already
       // marked done are left alone by markFailed's status guard.
       const error = err instanceof Error ? err : new Error(String(err));
-      this.log.error("binlog batch failed; demoting its rows to failed", {
-        error: error.message,
-      });
-      this.safeHook(() => this.hooks.onError?.(error));
+      if (error instanceof ProducerFencedError) {
+        this.stopFenced(error);
+      } else {
+        this.log.error("binlog batch failed; demoting its rows to failed", {
+          error: error.message,
+        });
+        this.safeHook(() => this.hooks.onError?.(error));
+      }
       await this.demote(batch);
     }
   }
@@ -264,7 +318,12 @@ export class MysqlBinlogRelay {
     const left: string[] = [];
     for (const id of ids) {
       try {
-        await this.store.markFailed(id, null, "failed");
+        // A fence is not the row's fault: do not count an attempt.
+        if (this.fenced && this.store.requeue) {
+          await this.store.requeue(id, new Date());
+        } else {
+          await this.store.markFailed(id, null, "failed");
+        }
       } catch (err) {
         left.push(id);
         this.log.warn("could not demote a failed binlog row; will retry", {
@@ -296,6 +355,7 @@ export class MysqlBinlogRelay {
     const byId = new Map(records.map((r) => [r.id, r]));
 
     const succeeded: string[] = [];
+    let fence: Error | null = null;
     for (const result of results) {
       const record = byId.get(result.recordId);
       if (!record) continue;
@@ -303,19 +363,19 @@ export class MysqlBinlogRelay {
         succeeded.push(record.id);
         this.safeHook(() => this.hooks.onPublished?.(result));
       } else {
-        await this.store.markFailed(record.id, null, "failed");
-        this.safeHook(() =>
-          this.hooks.onFailed?.(
-            record,
-            result.error ?? new Error("publish failed"),
-            true,
-          ),
-        );
+        const error = result.error ?? new Error("publish failed");
+        if (result.errorKind === "fenced") {
+          fence ??= error; // processBatch requeues the whole batch
+        } else {
+          await this.store.markFailed(record.id, null, "failed");
+        }
+        this.safeHook(() => this.hooks.onFailed?.(record, error, true));
       }
     }
     if (this.markPublished && succeeded.length > 0) {
       await this.store.markDone(succeeded);
     }
+    if (fence) throw new ProducerFencedError(fence);
   }
 }
 

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { NoopLogger, ProducerFencedError } from "@eventferry/core";
 import type {
+  OutboxRecord,
   OutboxStore,
   PublishableMessage,
   PublishResult,
@@ -401,5 +403,127 @@ describe("PostgresStreamingRelay restart", () => {
     expect(relay.fakeStream.acked).toContain("0/AB");
     expect(relay.streams).toHaveLength(1);
     await relay.stop();
+  });
+});
+
+describe("PostgresStreamingRelay producer fence", () => {
+  class FencedPublisher extends FakePublisher {
+    calls = 0;
+    override async publish(messages: PublishableMessage[]): Promise<PublishResult[]> {
+      this.calls++;
+      return messages.map((m) => ({
+        recordId: m.recordId,
+        ok: false,
+        error: new Error("INVALID_PRODUCER_EPOCH"),
+        errorKind: "fenced",
+      }));
+    }
+  }
+
+  /** One failed row is waiting for the internal retry loop. */
+  class FailedRowStore extends FakeStore {
+    requeued: string[] = [];
+    private rows: OutboxRecord[] = [
+      {
+        id: "7",
+        messageId: "m7",
+        topic: "orders.created",
+        aggregateType: "order",
+        aggregateId: "a7",
+        key: null,
+        payload: { ok: true },
+        headers: {},
+        traceId: null,
+        status: "processing",
+        attempts: 1,
+        nextRetryAt: null,
+        createdAt: new Date("2025-01-01"),
+        processedAt: null,
+      },
+    ];
+    override async claimBatch(): Promise<never[]> {
+      return this.rows.splice(0) as never[];
+    }
+    async requeue(id: string): Promise<void> {
+      this.requeued.push(id);
+    }
+  }
+
+  function fencedRelay(store: FakeStore) {
+    const publisher = new FencedPublisher();
+    const errors: Error[] = [];
+    const logged: string[] = [];
+    const logger = Object.assign(new NoopLogger(), {
+      error: (message: string) => void logged.push(message),
+    });
+    const relay = new TestStreamingRelay({
+      store,
+      publisher,
+      replication: { connectionString: "postgres://x", slot: "s", publication: "p" },
+      logger,
+      failedPollIntervalMs: 60_000,
+      hooks: { onError: (e) => errors.push(e) },
+    });
+    return { relay, publisher, errors, logged };
+  }
+
+  it("stops without acknowledging or failing the rows, so they are streamed again", async () => {
+    const store = new FakeStore();
+    const { relay, publisher, errors, logged } = fencedRelay(store);
+    await relay.start();
+    const stream = relay.fakeStream;
+
+    stream.insert(row({ id: "1" }));
+    void stream.commit("0/AB");
+    stream.insert(row({ id: "2", message_id: "m2" }));
+    await stream.commit("0/AC"); // queued behind the fenced commit
+    await flush(40);
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ProducerFencedError);
+    expect(logged).toEqual(["streaming relay stopped: producer fenced"]);
+    expect(store.failed).toEqual([]);
+    expect(stream.acked).toEqual([]);
+    expect(publisher.calls).toBe(1);
+    expect(stream.stopped).toBe(1);
+    expect(relay.streams).toHaveLength(1); // no restart
+    expect(publisher.disconnects).toBe(1);
+  });
+
+  it("a fence in the retry loop stops the stream too, reported once", async () => {
+    const store = new FailedRowStore();
+    const { relay, publisher, errors } = fencedRelay(store);
+    await relay.start();
+    await flush();
+
+    expect(store.requeued).toEqual(["7"]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ProducerFencedError);
+    expect(relay.streams.every((s) => s.stopped === 1)).toBe(true);
+    expect(publisher.disconnects).toBe(1);
+  });
+
+  it("a stop() that overlaps the relay's own stop waits for the same teardown", async () => {
+    const { relay, publisher } = fencedRelay(new FakeStore());
+    await relay.start();
+    const stream = relay.fakeStream;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    publisher.disconnect = async () => {
+      publisher.disconnects++;
+      await gate;
+    };
+
+    stream.insert(row());
+    await stream.commit("0/AB");
+    let stopped = false;
+    const stop = relay.stop().then(() => {
+      stopped = true;
+    });
+    await flush();
+    expect(stopped).toBe(false);
+    release();
+    await stop;
+    expect(publisher.disconnects).toBe(1);
   });
 });
