@@ -101,7 +101,7 @@ When a publish batch reports a fence:
 1. The `onProducerFenced(error)` hook fires (regardless of the recovery flag — informational).
 2. The driver disconnects + reconnects (`initTransactions` re-runs for transactional producers).
 3. The same batch is resent **once**.
-4. Still fenced? The publisher gives up and surfaces the failures unchanged. The relay then treats them as terminal, exactly like `fatal`: DLQ and mark dead. If the DLQ publish fails too, the record stays retryable instead of being lost.
+4. Still fenced? The publisher gives up and surfaces the failures unchanged, and the relay stops (see below).
 
 Concurrent fenced publishes share a single in-flight reconnect — the producer is never torn down twice while a recovery is in progress.
 
@@ -112,6 +112,42 @@ Enable when you're running a **single producer instance** against transient brok
 **Leave it OFF** when you're running **multiple producer instances**. Cross-instance fence is the broker telling the loser instance to stop — silently retrying again creates a thrashing leadership flip. Use a unique `transactionalId` per instance instead, and let the fence propagate so observability catches the collision.
 
 Default is `false`, which keeps multi-instance behavior free of surprises.
+
+### The relay stops when it is fenced
+
+A fence that reaches the relay (recovery is off, or it failed) says nothing about the records, so none of them is dead-lettered. The relay:
+
+1. puts the fenced records back in the outbox **without** counting an attempt,
+2. logs `relay stopped: producer fenced` at error level,
+3. calls its `onError` hook with a `ProducerFencedError` (`cause` is the broker's error),
+4. **stops** and disconnects.
+
+> [!IMPORTANT]
+> `start()` resolved long ago, so the error log and `onError` are the only places that tell you the relay is down.
+
+Exit there and let your supervisor start a fresh relay:
+
+```ts
+import { ProducerFencedError, Relay } from "@eventferry/core";
+
+new Relay({
+  store,
+  publisher,
+  hooks: {
+    onError: (err) => {
+      logger.error("relay error", { err });
+      // The relay has stopped: exit so the supervisor starts a fresh one.
+      if (err instanceof ProducerFencedError) process.exit(1);
+    },
+  },
+});
+```
+
+To restart in place instead, `await relay.stop()` and then `relay.start()`. Do that only if no other instance uses the same `transactionalId`, or the two will keep fencing each other.
+
+`PostgresStreamingRelay` and `MysqlBinlogRelay` stop the same way. The Postgres relay leaves the commit unacknowledged, so the next relay on the slot streams it again.
+
+This behavior is tested with the kafkajs driver. The confluent driver reports the same `fenced` kind, but the takeover has not been tested with it.
 
 ---
 
@@ -126,18 +162,19 @@ Are you running multiple replicas with the same workload?
 └─ Yes ────────────────► transactionalId MUST be unique per instance.
                          Callable form, derived from pod/replica context.
                          autoRecoverFromFence: false (default).
-                         Monitor onProducerFenced — non-zero rate means a
-                         transactionalId collision worth investigating.
+                         Handle ProducerFencedError in the relay's onError —
+                         it means a transactionalId collision, and the relay
+                         has stopped.
 ```
 
 ### Anti-patterns
 
 | Don't | Why |
 |---|---|
-| `transactionalId: "publisher"` on 3 replicas | All 3 fence each other in a loop. |
+| `transactionalId: "publisher"` on 3 replicas | They fence each other until one relay is left; the others stop. |
 | `transactionalId: crypto.randomUUID()` | Loses transaction recovery on restart — fresh UUID = fresh producer = no abort of the previous epoch's open txn. |
 | Forgetting `transactionalId` while `transactional: true` | Throws when the publisher is constructed. |
-| Single instance + `transactional: true` without enabling `autoRecoverFromFence` | A transient fence (for example during a broker rolling restart) goes to the DLQ instead of being recovered. |
+| Single instance + `transactional: true` without enabling `autoRecoverFromFence` | A transient fence (for example during a broker rolling restart) stops the relay instead of being recovered. |
 
 ---
 

@@ -160,7 +160,11 @@ new Relay({
     },
     onDead: (record, err) =>
       log.error("record is dead", { recordId: record.id, err: err.message }),
-    onError: (err) => log.error("relay error", { err: err.message }),
+    onError: (err) => {
+      log.error("relay error", { err: err.message });
+      // The relay has stopped: exit so the supervisor starts a fresh one.
+      if (err instanceof ProducerFencedError) process.exit(1); // from @eventferry/core
+    },
   },
 });
 ```
@@ -171,7 +175,7 @@ new Relay({
 | `onPublished(result)` | Per record, after a successful publish. |
 | `onFailed(record, err, willRetry)` | Per-record failure. `willRetry: false` means the record will not be retried and goes to the DLQ (if configured) or is marked dead. |
 | `onDead(record, err)` | A record will not be retried and has been routed to the DLQ or marked dead. |
-| `onError(err)` | Batch-level error not attributable to a single record (DB error, publisher crash). |
+| `onError(err)` | Batch-level error not attributable to a single record (DB error, publisher crash). The relay keeps polling, except after a `ProducerFencedError`: then **it has stopped**, and this hook and the error log are the only places that tell you. |
 
 ---
 

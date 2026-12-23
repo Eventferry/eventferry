@@ -180,6 +180,9 @@ returns 0 (rows inserted during the drain can be published twice).
 
 A batch that fails outright (for example the broker is down) is demoted to
 `failed`, so the internal retry loop republishes it with the usual backoff and DLQ.
+If Kafka fences the producer, the rows in hand are demoted without counting an
+attempt and the relay stops; see
+[Producer-fenced restart](../kafka/README.md#producer-fenced-restart).
 
 ## Running on an older engine
 

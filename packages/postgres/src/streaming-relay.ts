@@ -2,6 +2,7 @@ import {
   buildPublishable,
   ConsoleLogger,
   JsonSerializer,
+  ProducerFencedError,
   Relay,
 } from "@eventferry/core";
 import type {
@@ -78,6 +79,10 @@ export interface ReplicationStream {
  * effects commit, so a crash re-streams and re-publishes (a duplicate idempotent
  * consumers absorb). Ordering is best-effort per aggregate — a retried failure
  * lands after later same-aggregate rows; use the polling relay for strict order.
+ *
+ * When Kafka fences the producer the relay stops itself and reports a
+ * `ProducerFencedError` through its error log and `hooks.onError`. The commit
+ * is not acknowledged, so the next relay on the slot streams it again.
  */
 export class PostgresStreamingRelay {
   private readonly store: OutboxStore;
@@ -96,6 +101,8 @@ export class PostgresStreamingRelay {
   private inFlight = 0;
   private lastAckedLsn = "0/0";
   private running = false;
+  private stopPromise: Promise<void> | null = null;
+  private fenced = false;
   // Bumped whenever the stream is replaced: events and queued batches from an
   // older stream are dropped, so nothing past a failed commit is acknowledged.
   private generation = 0;
@@ -123,7 +130,17 @@ export class PostgresStreamingRelay {
       dlq: opts.dlq,
       serializer: this.serializer,
       logger: opts.logger,
-      hooks: opts.hooks,
+      // The retry loop shares our producer: when it is fenced, so are we.
+      hooks: {
+        onBatchClaimed: (count) => this.hooks.onBatchClaimed?.(count),
+        onPublished: (result) => this.hooks.onPublished?.(result),
+        onFailed: (...args) => this.hooks.onFailed?.(...args),
+        onDead: (...args) => this.hooks.onDead?.(...args),
+        onError: (error) =>
+          error instanceof ProducerFencedError
+            ? this.stopFenced(error)
+            : this.hooks.onError?.(error),
+      } satisfies Required<RelayHooks>,
       pollIntervalMs: opts.failedPollIntervalMs ?? 5000,
     });
   }
@@ -131,6 +148,7 @@ export class PostgresStreamingRelay {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
+    this.fenced = false;
     await this.retryRelay.start(); // connects publisher + starts the failed-only loop
     await this.openStream();
     this.log.info("streaming relay started", { slot: this.replication.slot });
@@ -201,14 +219,45 @@ export class PostgresStreamingRelay {
   }
 
   async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise; // share the teardown in progress
     if (!this.running) return;
+    this.stopPromise = this.doStop().finally(() => {
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
+  }
+
+  private async doStop(): Promise<void> {
     this.running = false;
     if (this.restartTimer) clearTimeout(this.restartTimer);
     this.restartTimer = null;
-    await this.stream?.stop();
-    await this.tail; // drain any in-flight batch
-    await this.retryRelay.stop(); // stops the loop + disconnects publisher
+    try {
+      await this.stream?.stop();
+      await this.tail; // drain any in-flight batch
+    } finally {
+      await this.retryRelay.stop(); // stops the loop + disconnects publisher
+    }
     this.log.info("streaming relay stopped");
+  }
+
+  /**
+   * Another producer owns our identity now: publishing on would only fail more
+   * batches. The stream and the retry loop can both get here; report it once.
+   */
+  private stopFenced(error: ProducerFencedError): void {
+    if (this.fenced) return;
+    this.fenced = true;
+    this.generation++; // unacknowledged commits are streamed again on the next start
+    this.log.error("streaming relay stopped: producer fenced", {
+      error: error.message,
+    });
+    // Not awaited: stop() waits for the batch or retry loop that is calling this.
+    this.stop().catch((err: unknown) =>
+      this.log.warn("teardown after a producer fence threw", {
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    this.safeHook(() => this.hooks.onError?.(error));
   }
 
   /**
@@ -245,6 +294,10 @@ export class PostgresStreamingRelay {
       // A failure here (e.g. a DB write while demoting) must NOT advance the
       // LSN, and neither may any later commit: restart from confirmed_flush.
       const error = err instanceof Error ? err : new Error(String(err));
+      if (error instanceof ProducerFencedError) {
+        this.stopFenced(error);
+        return;
+      }
       this.log.error("streaming batch failed; restarting the stream", {
         error: error.message,
       });
@@ -292,6 +345,7 @@ export class PostgresStreamingRelay {
     const byId = new Map(records.map((r) => [r.id, r]));
 
     const succeeded: string[] = [];
+    let fence: Error | null = null;
     for (const result of results) {
       const record = byId.get(result.recordId);
       if (!record) continue;
@@ -299,20 +353,20 @@ export class PostgresStreamingRelay {
         succeeded.push(record.id);
         this.safeHook(() => this.hooks.onPublished?.(result));
       } else {
-        // Demote to failed (due now); the internal retry loop owns backoff/DLQ.
-        await this.store.markFailed(record.id, null, "failed");
-        this.safeHook(() =>
-          this.hooks.onFailed?.(
-            record,
-            result.error ?? new Error("publish failed"),
-            true,
-          ),
-        );
+        const error = result.error ?? new Error("publish failed");
+        if (result.errorKind === "fenced") {
+          fence ??= error; // stays pending: its commit is streamed again
+        } else {
+          // Demote to failed (due now); the internal retry loop owns backoff/DLQ.
+          await this.store.markFailed(record.id, null, "failed");
+        }
+        this.safeHook(() => this.hooks.onFailed?.(record, error, true));
       }
     }
     if (this.markPublished && succeeded.length > 0) {
       await this.store.markDone(succeeded);
     }
+    if (fence) throw new ProducerFencedError(fence);
   }
 }
 

@@ -191,6 +191,9 @@ If your build does not emit decorator metadata (esbuild, Vite), inject it explic
 - **Shutdown:** `beforeApplicationShutdown` calls `relay.stop()`, which finishes the in-flight
   batch and disconnects the publisher. This runs before every module's `onApplicationShutdown`,
   so end your database pool there (or later), not in `onModuleDestroy`.
+- **Producer fence:** if Kafka fences the relay's producer (another instance uses the same
+  `transactionalId`), the relay stops but the app keeps running. Handle `ProducerFencedError` in
+  `relay.hooks.onError`, for example by exiting the process.
 - Call `app.enableShutdownHooks()` in `main.ts` so that `SIGTERM` and `SIGINT` run these hooks.
 
 Running several replicas is safe. Each one runs a relay, and the stores claim rows with

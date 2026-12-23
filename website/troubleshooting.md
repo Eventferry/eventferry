@@ -100,7 +100,7 @@ The IAM or ACL identity the relay runs as lacks write permission on the target t
 
 ---
 
-## "Producer fences in a loop"
+## "Relay stopped: producer fenced"
 
 ### Diagnose
 
@@ -112,7 +112,7 @@ new KafkaPublisher({
 });
 ```
 
-A steady non-zero fence rate usually means two producer instances share the same `transactionalId`. The broker fences the older producer when the newer one initialises, so two instances that keep restarting can fence each other repeatedly.
+The relay stopped itself and passed a `ProducerFencedError` to its `onError` hook. This usually means two producer instances share the same `transactionalId`. The broker fences the older producer when the newer one initialises, so two instances that keep restarting can fence each other repeatedly. The records are safe: they went back to the outbox without a counted attempt.
 
 ### Fix
 
@@ -125,7 +125,7 @@ new KafkaPublisher({
 });
 ```
 
-Do not enable `autoRecoverFromFence: true` on a multi-instance setup: it can hide the collision. Leave it off (the default), let the fence surface, and rely on unique IDs. See [Transactions and EOS](/transactions-and-eos).
+Do not enable `autoRecoverFromFence: true` on a multi-instance setup: it can hide the collision. Leave it off (the default), let the fence surface, and rely on unique IDs. See [Transactions and EOS](/transactions-and-eos#the-relay-stops-when-it-is-fenced) for restarting the relay from `onError`.
 
 ---
 

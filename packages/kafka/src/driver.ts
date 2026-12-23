@@ -147,8 +147,8 @@ export interface KafkaConnectionConfig {
 
 /**
  * Choice of partitioner. Only honored by the kafkajs driver — the confluent
- * driver uses librdkafka's `consistent_random` (key-aware sticky) and
- * partitioner override is out of scope for this release.
+ * client always uses librdkafka's `murmur2_random`, which puts a key on the
+ * same partition as the Java client.
  *
  * - `"java-compatible"` (recommended for greenfield): kafkajs's
  *   `Partitioners.JavaCompatiblePartitioner`. Matches the Java client's

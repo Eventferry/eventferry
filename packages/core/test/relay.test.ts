@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ProducerFencedError } from "../src/errors.js";
 import { Relay } from "../src/relay.js";
 import { NoopLogger } from "../src/serializer.js";
 import type {
@@ -705,22 +706,6 @@ describe("Relay failure isolation", () => {
     expect(store.failed[0]!.retryAt!.getTime()).toBeGreaterThan(before);
   });
 
-  it("treats fenced as terminal like fatal instead of burning the retry budget", async () => {
-    const store = new FakeStore([makeRecord({ id: "1", attempts: 0 })]);
-    const pub = new FakePublisher(new Set(["1"]), new Map([["1", "fenced"]]));
-    const relay = new Relay({
-      store,
-      publisher: pub,
-      logger: quiet,
-      dlq: { topic: "dlq" },
-    });
-
-    await relay.tick();
-
-    expect(store.failed).toEqual([{ id: "1", retryAt: null, status: "dead" }]);
-    expect(pub.dlq).toHaveLength(1);
-  });
-
   it("a failed start() tears down what started and can be retried", async () => {
     const pub = new FakePublisher();
     let wakerStarts = 0;
@@ -858,5 +843,169 @@ describe("Relay failure isolation", () => {
     await expect(relay.stop()).resolves.toBeUndefined();
 
     expect(pub.published.map((m) => m.recordId)).toContain("1");
+  });
+});
+
+describe("Relay producer fence", () => {
+  const quiet = new NoopLogger();
+  const flush = () => new Promise((r) => setTimeout(r, 30));
+  const fences = (...ids: string[]) =>
+    new FakePublisher(new Set(ids), new Map(ids.map((id) => [id, "fenced"])));
+
+  class ClosableStore extends FakeStore {
+    claims = 0;
+    closes = 0;
+    override async claimBatch(n: number): Promise<OutboxRecord[]> {
+      this.claims++;
+      return super.claimBatch(n);
+    }
+    async close(): Promise<void> {
+      this.closes++;
+    }
+  }
+
+  it("puts fenced records back without a counted attempt, then rejects the tick", async () => {
+    const store = new FakeStore([
+      makeRecord({ id: "1", attempts: 4 }), // a counted attempt would be its last
+      makeRecord({ id: "2" }),
+    ]);
+    const pub = fences("1", "2");
+    const failed: [string, boolean][] = [];
+    const dead: string[] = [];
+    const relay = new Relay({
+      store,
+      publisher: pub,
+      logger: quiet,
+      dlq: { topic: "dlq" },
+      hooks: {
+        onFailed: (r, _e, willRetry) => failed.push([r.id, willRetry]),
+        onDead: (r) => dead.push(r.id),
+      },
+    });
+
+    const err = await relay.tick().then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(ProducerFencedError);
+    expect((err as ProducerFencedError).name).toBe("ProducerFencedError");
+    expect((err as ProducerFencedError).cause).toMatchObject({ message: "boom" });
+    expect(store.requeueCalls.map((c) => c.id)).toEqual(["1", "2"]);
+    // Due at once: another instance can deliver them right away.
+    expect(store.requeueCalls[0]!.retryAt.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(store.failed).toEqual([]);
+    expect(pub.dlq).toEqual([]);
+    expect(dead).toEqual([]);
+    expect(failed).toEqual([["1", true], ["2", true]]);
+  });
+
+  it("finishes the bookkeeping of the whole batch before it rejects", async () => {
+    const store = new FakeStore(["1", "2", "3"].map((id) => makeRecord({ id })));
+    const pub = new FakePublisher(
+      new Set(["1", "3"]),
+      new Map<string, PublishErrorKind>([["1", "fenced"], ["3", "poison"]]),
+    );
+    const relay = new Relay({ store, publisher: pub, logger: quiet });
+
+    await expect(relay.tick()).rejects.toBeInstanceOf(ProducerFencedError);
+
+    expect(store.done).toEqual(["2"]);
+    expect(store.requeueCalls.map((c) => c.id)).toEqual(["1"]);
+    expect(store.failed).toEqual([{ id: "3", retryAt: null, status: "dead" }]);
+  });
+
+  it("falls back to markFailed when the store has no requeue method", async () => {
+    const store = new FakeStore([makeRecord({ id: "1", attempts: 4 })]);
+    (store as unknown as { requeue?: unknown }).requeue = undefined;
+    const relay = new Relay({ store, publisher: fences("1"), logger: quiet });
+
+    await expect(relay.tick()).rejects.toBeInstanceOf(ProducerFencedError);
+
+    expect(store.failed).toHaveLength(1);
+    expect(store.failed[0]).toMatchObject({ id: "1", status: "failed" });
+    expect(store.failed[0]!.retryAt).toBeInstanceOf(Date);
+  });
+
+  it("stops a running relay and reports it in the error log and through onError", async () => {
+    const store = new ClosableStore([makeRecord({ id: "1" })]);
+    const pub = fences("1");
+    const errors: Error[] = [];
+    const logged: string[] = [];
+    const logger = Object.assign(new NoopLogger(), {
+      error: (message: string) => void logged.push(message),
+    });
+    const relay = new Relay({
+      store,
+      publisher: pub,
+      logger,
+      pollIntervalMs: 1,
+      hooks: { onError: (e) => errors.push(e) },
+    });
+
+    await relay.start();
+    await flush();
+    const claims = store.claims;
+    store.add(makeRecord({ id: "2" }));
+    await flush();
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ProducerFencedError);
+    expect(logged).toEqual(["relay stopped: producer fenced"]);
+    expect(store.claims).toBe(claims); // it no longer takes work
+    expect(pub.disconnects).toBe(1);
+    expect(store.closes).toBe(1);
+  });
+
+  it("a stop() that overlaps the relay's own stop waits for the same teardown", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const store = new ClosableStore([makeRecord({ id: "1" })]);
+    const pub = fences("1");
+    pub.disconnect = async () => {
+      pub.disconnects++;
+      await gate;
+    };
+    let stopped = false;
+    let userStop: Promise<void> | undefined;
+    const relay: Relay = new Relay({
+      store,
+      publisher: pub,
+      logger: quiet,
+      pollIntervalMs: 1,
+      hooks: {
+        onError: () => {
+          userStop = relay.stop().then(() => {
+            stopped = true;
+          });
+        },
+      },
+    });
+
+    await relay.start();
+    await flush();
+    expect(stopped).toBe(false); // a process that exits after stop() must not cut it short
+    release();
+    await userStop;
+
+    expect(pub.disconnects).toBe(1);
+    expect(store.closes).toBe(1);
+  });
+
+  it("can be started again after it stopped itself", async () => {
+    const store = new ClosableStore([makeRecord({ id: "1" })]);
+    const pub = fences("1");
+    const relay = new Relay({ store, publisher: pub, logger: quiet, pollIntervalMs: 1 });
+    await relay.start();
+    await flush();
+
+    await relay.stop();
+    await relay.start();
+    store.add(makeRecord({ id: "2" }));
+    await flush();
+
+    expect(pub.connects).toBe(2);
+    expect(store.done).toEqual(["2"]);
+    await relay.stop();
   });
 });

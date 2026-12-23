@@ -49,6 +49,7 @@ export interface KafkaPublisherHooks {
    *   producer's leader-election counter or warn the operator.
    * - When `autoRecoverFromFence` is off, the publisher surfaces the
    *   fenced result unchanged and the hook is still fired for visibility.
+   *   The relay then stops; handle that in the relay's own `onError` hook.
    */
   onProducerFenced?(error: Error): void | Promise<void>;
 }

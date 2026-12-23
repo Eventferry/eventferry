@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { NoopLogger, ProducerFencedError } from "@eventferry/core";
 import type {
+  OutboxRecord,
   OutboxStore,
   PublishableMessage,
   PublishResult,
@@ -291,5 +293,139 @@ describe("MysqlBinlogRelay publishing", () => {
     expect(publisher.published.map((m) => m.recordId)).toEqual(["1", "2", "3"]);
     expect(fake.acked).toEqual([pos(100), pos(200), pos(300)]);
     await relay.stop();
+  });
+});
+
+describe("MysqlBinlogRelay producer fence", () => {
+  class FencedPublisher extends FakePublisher {
+    calls = 0;
+    override async publish(messages: PublishableMessage[]): Promise<PublishResult[]> {
+      this.calls++;
+      return messages.map((m) => ({
+        recordId: m.recordId,
+        ok: false,
+        error: new Error("INVALID_PRODUCER_EPOCH"),
+        errorKind: "fenced",
+      }));
+    }
+  }
+
+  class RequeueStore extends FakeStore {
+    requeued: string[] = [];
+    constructor(private readonly failedRows: OutboxRecord[] = []) {
+      super();
+    }
+    override async claimBatch(): Promise<never[]> {
+      return this.failedRows.splice(0) as never[];
+    }
+    async requeue(id: string): Promise<void> {
+      this.requeued.push(id);
+    }
+  }
+
+  function fencedRelay(store: FakeStore) {
+    const publisher = new FencedPublisher();
+    const fake = new FakeStream();
+    const errors: Error[] = [];
+    const logged: string[] = [];
+    const logger = Object.assign(new NoopLogger(), {
+      error: (message: string) => void logged.push(message),
+    });
+    const relay = new TestRelay(
+      {
+        store,
+        publisher,
+        binlog: { host: "localhost", user: "u", password: "p", database: "shop" },
+        logger,
+        failedPollIntervalMs: 100_000,
+        hooks: { onError: (e) => errors.push(e) },
+      },
+      fake,
+    );
+    return { relay, publisher, fake, errors, logged };
+  }
+
+  it("requeues the fenced and the queued rows without a counted attempt, then stops", async () => {
+    const store = new RequeueStore();
+    const { relay, publisher, fake, errors, logged } = fencedRelay(store);
+    await relay.start();
+
+    void fake.commit(
+      [row({ id: "1", message_id: "m1" }), row({ id: "2", message_id: "m2" })],
+      pos(100),
+    );
+    await fake.commit([row({ id: "3", message_id: "m3" })], pos(200));
+    await flush();
+
+    expect(store.requeued).toEqual(["1", "2", "3"]);
+    expect(store.failed).toEqual([]);
+    expect(fake.acked).toEqual([]);
+    expect(publisher.calls).toBe(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ProducerFencedError);
+    expect(logged).toEqual(["mysql binlog relay stopped: producer fenced"]);
+    expect(fake.stopped).toBe(1);
+    expect(publisher.disconnects).toBe(1);
+  });
+
+  it("falls back to markFailed when the store has no requeue method", async () => {
+    const store = new FakeStore();
+    const { relay, fake } = fencedRelay(store);
+    await relay.start();
+    await fake.commit([row({ id: "1" })], pos(100));
+    await flush();
+    expect(store.failed).toEqual([{ id: "1", status: "failed" }]);
+  });
+
+  it("a fence in the retry loop stops the stream too, reported once", async () => {
+    const store = new RequeueStore([
+      {
+        id: "7",
+        messageId: "m7",
+        topic: "orders.created",
+        aggregateType: "order",
+        aggregateId: "a7",
+        key: null,
+        payload: { ok: true },
+        headers: {},
+        traceId: null,
+        status: "processing",
+        attempts: 1,
+        nextRetryAt: null,
+        createdAt: new Date("2026-01-01"),
+        processedAt: null,
+      },
+    ]);
+    const { relay, publisher, fake, errors } = fencedRelay(store);
+    await relay.start();
+    await flush();
+
+    expect(store.requeued).toEqual(["7"]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ProducerFencedError);
+    expect(fake.started).toBe(fake.stopped);
+    expect(publisher.disconnects).toBe(1);
+  });
+
+  it("a stop() that overlaps the relay's own stop waits for the same teardown", async () => {
+    const { relay, publisher, fake } = fencedRelay(new RequeueStore());
+    await relay.start();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    publisher.disconnect = async () => {
+      publisher.disconnects++;
+      await gate;
+    };
+
+    await fake.commit([row()], pos(100));
+    let stopped = false;
+    const stop = relay.stop().then(() => {
+      stopped = true;
+    });
+    await flush();
+    expect(stopped).toBe(false);
+    release();
+    await stop;
+    expect(publisher.disconnects).toBe(1);
   });
 });

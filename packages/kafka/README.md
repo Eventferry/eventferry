@@ -385,7 +385,40 @@ What happens on a fenced batch:
 
 Concurrent fenced publishes share a single in-flight reconnect — the producer is not torn down twice while a recovery is in progress.
 
-**Default is `false`**: the fenced result propagates to the relay, which treats it as terminal like `fatal` (DLQ + `dead`, no retry budget burned). If the DLQ publish fails too (it shares the fenced producer), the record stays `failed` and is retried later instead of being marked `dead`.
+**Default is `false`**: the fenced result goes straight to the relay.
+
+### The relay stops when it is fenced
+
+A fence that reaches the relay (recovery is off, or it failed) says nothing about the records, so none of them is dead-lettered. The relay:
+
+1. puts the fenced records back in the outbox **without** counting an attempt,
+2. logs `relay stopped: producer fenced` at error level,
+3. calls its `onError` hook with a `ProducerFencedError` (`cause` is the broker's error),
+4. **stops** and disconnects.
+
+`start()` resolved long ago, so the log and `onError` are the only places that tell you. Exit there and let your supervisor start a fresh relay:
+
+```ts
+import { ProducerFencedError, Relay } from "@eventferry/core";
+
+new Relay({
+  store,
+  publisher,
+  hooks: {
+    onError: (err) => {
+      logger.error("relay error", { err });
+      // The relay has stopped: exit so the supervisor starts a fresh one.
+      if (err instanceof ProducerFencedError) process.exit(1);
+    },
+  },
+});
+```
+
+To restart in place instead, `await relay.stop()` and then `relay.start()`. Do that only if no other instance uses the same `transactionalId`, or the two will keep fencing each other.
+
+`OUT_OF_ORDER_SEQUENCE_NUMBER` and `UNKNOWN_PRODUCER_ID` do not stop the relay: the producer lost its sequence state, not its identity. The kafkajs driver opens a new producer and the records follow the normal retry policy.
+
+This behavior is tested with the kafkajs driver. The confluent driver reports the same `fenced` kind, but the takeover has not been tested with it.
 
 ### `transactional.id` strategy for multi-instance EOS
 

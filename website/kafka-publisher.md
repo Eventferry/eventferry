@@ -124,7 +124,7 @@ new KafkaPublisher({
 
 ## DLQ routing
 
-When a record exhausts `retry.maxAttempts` or hits a `fatal`, `poison` or `fenced` error, the relay builds the DLQ message and calls `publisher.publishToDlq(message, error)`. The message goes to the single `dlq.topic` you configure on the relay (there is no default topic; without one, dead records are parked). It carries the original payload and key plus these headers:
+When a record exhausts `retry.maxAttempts` or hits a `fatal` or `poison` error, the relay builds the DLQ message and calls `publisher.publishToDlq(message, error)`. The message goes to the single `dlq.topic` you configure on the relay (there is no default topic; without one, dead records are parked). It carries the original payload and key plus these headers:
 
 | Header | Value |
 |---|---|
@@ -152,7 +152,7 @@ Every failed `PublishResult` carries an `errorKind`:
 | `poison` | Same as `fatal`. Record-level rejection (oversized, corrupt). When several records in a batch come back `poison`, the publisher re-sends them one by one so only the bad record is dead-lettered. |
 | `backpressure` | Requeue WITHOUT incrementing attempts, after `retry.backpressureDelayMs` (default 1000 ms); the producer buffer is full. |
 | `quota` | Retry with a longer backoff (`retry.quotaMultiplier`, default 5). Counts as an attempt. |
-| `fenced` | The broker fenced this producer epoch. Terminal for the relay, like `fatal`, unless the publisher recovers first. See [Transactions and EOS](/transactions-and-eos). |
+| `fenced` | The broker fenced this producer epoch. Requeue WITHOUT incrementing attempts, then **the relay stops** and calls `onError`, unless the publisher recovers first. See [Transactions and EOS](/transactions-and-eos). |
 
 The publisher classifies errors from each driver's native error types. Full mapping → [Reliability and Error Handling](/reliability-and-error-handling).
 

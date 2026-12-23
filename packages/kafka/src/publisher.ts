@@ -75,7 +75,10 @@ export interface KafkaPublisherOptions
    * `transactionalId`, and silently retrying again would mask the
    * misconfiguration.
    *
-   * Default `false` to preserve the previous "fenced → fatal" semantics.
+   * Default `false`: the fenced result goes straight to the relay, which
+   * requeues the records without counting an attempt and STOPS, reporting a
+   * `ProducerFencedError` through its error log and `onError` hook. The same
+   * happens when the recovery above fails.
    * Turn it on when running a single producer instance against transient
    * brokers (rolling restarts, network blips) where a fence is usually
    * just a transient epoch mismatch.
