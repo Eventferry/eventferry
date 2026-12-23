@@ -99,6 +99,8 @@ const RETRIABLE_TYPES = new Set<string>([
   // fine and a new producer sends them (see isSequenceError).
   "OUT_OF_ORDER_SEQUENCE_NUMBER",
   "UNKNOWN_PRODUCER_ID",
+  // The broker failed in a way it cannot name, e.g. a takeover during commit.
+  "UNKNOWN",
 ]);
 
 const POISON_TYPES = new Set<string>([
@@ -131,6 +133,7 @@ const FATAL_TYPES = new Set<string>([
 
 /** Numeric fallback for clusters that only return the wire code. */
 const CODE_TO_KIND: ReadonlyMap<number, PublishErrorKind> = new Map([
+  [-1, "retriable"], // UNKNOWN
   [2, "poison"], // CORRUPT_MESSAGE
   [3, "retriable"], // UNKNOWN_TOPIC_OR_PARTITION
   [5, "retriable"], // LEADER_NOT_AVAILABLE

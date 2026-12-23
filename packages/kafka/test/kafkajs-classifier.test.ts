@@ -137,6 +137,7 @@ describe("classifyKafkajsError — review fixes", () => {
     ["TRANSACTION_COORDINATOR_FENCED", 52, "fenced"],
     ["OUT_OF_ORDER_SEQUENCE_NUMBER", 45, "retriable"],
     ["UNKNOWN_PRODUCER_ID", 59, "retriable"],
+    ["UNKNOWN", -1, "retriable"],
     ["RECORD_LIST_TOO_LARGE", 18, "poison"],
     ["INVALID_TOPIC_EXCEPTION", 17, "poison"],
   ])("%s → %s", (type, code, want) => {

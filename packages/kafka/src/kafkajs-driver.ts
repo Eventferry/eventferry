@@ -266,8 +266,14 @@ export class KafkaJsDriver implements KafkaDriver {
         await txn.commit();
         return messages.map((m) => ({ recordId: m.recordId, ok: true }));
       } catch (err) {
-        await txn.abort().catch(() => undefined);
-        this.markStaleIfUnusable(producer, err);
+        const aborted = await txn.abort().then(
+          () => true,
+          () => false,
+        );
+        // kafkajs stays stuck in a transaction it could not abort. A fenced
+        // producer is kept: a new one would take the id back from its owner.
+        const stuck = !aborted && classifyKafkajsError(err) !== "fenced";
+        if (stuck || isSequenceError(err)) this.markStale(producer);
         const error = err instanceof Error ? err : new Error(String(err));
         // Notify the abort hook BEFORE returning failedResults. The hook is
         // best-effort: try/catch around it so a misbehaving hook can't make
@@ -285,14 +291,14 @@ export class KafkaJsDriver implements KafkaDriver {
       await producer.sendBatch(batch);
       return messages.map((m) => ({ recordId: m.recordId, ok: true }));
     } catch (err) {
-      this.markStaleIfUnusable(producer, err);
+      if (isSequenceError(err)) this.markStale(producer);
       return failedResults(messages, err);
     }
   }
 
-  private markStaleIfUnusable(producer: KjsProducer, err: unknown): void {
+  private markStale(producer: KjsProducer): void {
     // A concurrent send may already have replaced the producer that failed.
-    if (this.producer === producer && isSequenceError(err)) this.stale = true;
+    if (this.producer === producer) this.stale = true;
   }
 }
 

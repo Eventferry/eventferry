@@ -254,6 +254,47 @@ describe("KafkaJsDriver producer replacement", () => {
     expect(broken.connected).toBe(false);
   });
 
+  /** Its commit fails, and so does the abort that follows. */
+  function stuckInTransaction(commitError: Error, abortError: Error): FakeProducer {
+    const producer = new FakeProducer();
+    producer.transaction = async () => ({
+      async sendBatch() {},
+      async commit() {
+        throw commitError;
+      },
+      async abort() {
+        throw abortError;
+      },
+    });
+    return producer;
+  }
+
+  it("replaces a producer that could not abort: kafkajs leaves it stuck in the transaction", async () => {
+    const stuck = stuckInTransaction(
+      protocolError("UNKNOWN", -1), // Kafka's answer to a takeover during commit
+      new Error("cannot abort while committing"),
+    );
+    const d = new SequenceDriver([stuck, new FakeProducer()], true);
+    await d.connect();
+
+    const failed = await d.sendBatch([msg()]);
+    expect(failed[0]).toMatchObject({ ok: false, errorKind: "retriable" });
+    expect((await d.sendBatch([msg()]))[0]?.ok).toBe(true);
+    expect(d.created).toBe(2);
+  });
+
+  it("keeps a fenced producer: replacing it would take the id back", async () => {
+    const fenced = stuckInTransaction(
+      protocolError("INVALID_PRODUCER_EPOCH", 47),
+      new Error("cannot abort while committing"),
+    );
+    const d = new SequenceDriver([fenced, new FakeProducer()], true);
+    await d.connect();
+    expect((await d.sendBatch([msg()]))[0]?.errorKind).toBe("fenced");
+    expect((await d.sendBatch([msg()]))[0]?.errorKind).toBe("fenced");
+    expect(d.created).toBe(1);
+  });
+
   it("keeps the producer after an ordinary failure", async () => {
     const d = new SequenceDriver(
       [new FakeProducer(protocolError("NOT_LEADER_FOR_PARTITION", 6))],
