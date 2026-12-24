@@ -1,5 +1,11 @@
 # eventferry
 
+## 1.2.6
+
+### Patch Changes
+
+- @eventferry/all@3.4.6
+
 ## 1.2.5
 
 ### Patch Changes
