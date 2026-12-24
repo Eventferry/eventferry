@@ -242,6 +242,14 @@ npm i @eventferry/all
 
 ---
 
+## Other languages
+
+**Rust:** the crate [`eventferry`](https://crates.io/crates/eventferry) ([API docs](https://docs.rs/eventferry), [repository](https://github.com/Eventferry/rustferry)). It uses the same outbox table and sends the same Kafka messages as the npm packages, so a Rust and a TypeScript relay can run against one table. Version 0.1 has a PostgreSQL store and a Kafka publisher.
+
+Before you run both, read [Using it with the TypeScript packages](https://github.com/Eventferry/rustferry#using-it-with-the-typescript-packages), which also lists the [deliberate differences](https://github.com/Eventferry/rustferry#where-the-rust-version-differs).
+
+---
+
 ## Version compatibility
 
 Every package follows **independent SemVer**, so a minor on `@eventferry/kafka` doesn't force a bump on `@eventferry/postgres`. Compatibility is encoded in each package's `package.json`:

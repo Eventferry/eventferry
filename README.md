@@ -115,6 +115,14 @@ flowchart LR
 
 Each package has its own README with the full option list and operational notes.
 
+### Other languages
+
+- **Rust:** the crate [`eventferry`](https://crates.io/crates/eventferry) ([API docs](https://docs.rs/eventferry),
+  [repository](https://github.com/Eventferry/rustferry)). It uses the same outbox table and sends the same
+  Kafka messages as the npm packages, so a Rust and a TypeScript relay can run against one table.
+  Version 0.1 has a PostgreSQL store and a Kafka publisher. A few
+  [differences](https://github.com/Eventferry/rustferry#where-the-rust-version-differs) are deliberate.
+
 ## Requirements
 
 - **Node.js 18+**
