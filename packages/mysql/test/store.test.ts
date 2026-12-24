@@ -255,7 +255,7 @@ describe("MysqlStore constructor", () => {
 });
 
 describe("MysqlStore.claimBatch", () => {
-  const READ_COMMITTED = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+  const TIMEOUT_US = 60_000_000; // the default claimTimeoutMs
   const sampleRow = {
     id: 7,
     message_id: "m7",
@@ -273,17 +273,15 @@ describe("MysqlStore.claimBatch", () => {
     processed_at: null,
   };
 
-  function claimResponder(due: Array<{ id: number }>, rows: unknown[]): Responder {
-    return (sql) => {
-      if (/FOR UPDATE SKIP LOCKED/.test(sql)) return due;
-      if (/^\s*SELECT[\s\S]*message_id/i.test(sql)) return rows;
-      if (/^\s*UPDATE\s/i.test(sql)) return { affectedRows: rows.length };
-      return NULL_ROWS;
-    };
-  }
-
-  function lockingSelect(pool: FakePool) {
-    return pool.connection.calls.find((c) => /FOR UPDATE SKIP LOCKED/.test(c.sql));
+  /** `heads`: what each unlocked read returns. `locked`: what each locking SELECT returns. */
+  function claimPool(heads: number[][], locked: unknown[][]): FakePool {
+    const headReads = [...heads];
+    const lockReads = [...locked];
+    return new FakePool({
+      poolResponder: () => (headReads.shift() ?? []).map((id) => ({ id })),
+      connectionResponder: (sql) =>
+        /FOR UPDATE SKIP LOCKED/.test(sql) ? (lockReads.shift() ?? []) : { affectedRows: 1 },
+    });
   }
 
   it("reads payload and headers as JSON text, so they are parsed exactly once", async () => {
@@ -292,9 +290,7 @@ describe("MysqlStore.claimBatch", () => {
       payload: JSON.stringify('{"a":1}'), // a payload that is itself a JSON string
       headers: '{"h":"1"}',
     };
-    const pool = new FakePool({
-      connectionResponder: claimResponder([{ id: 7 }], [textRow]),
-    });
+    const pool = claimPool([[7]], [[textRow]]);
     const store = new MysqlStore({ pool });
 
     const [record] = await store.claimBatch(10);
@@ -306,107 +302,98 @@ describe("MysqlStore.claimBatch", () => {
     expect(record?.headers).toEqual({ h: "1" });
   });
 
-  it("uses FOR UPDATE SKIP LOCKED with the head-of-aggregate guard", async () => {
-    const pool = new FakePool({
-      connectionResponder: claimResponder([{ id: 7 }], [sampleRow]),
-    });
-    const store = new MysqlStore({ pool });
-    const out = await store.claimBatch(10);
+  it("reads the due heads of the aggregates without locking anything", async () => {
+    const pool = claimPool([[7]], [[sampleRow]]);
+    const out = await new MysqlStore({ pool }).claimBatch(42);
 
-    expect(out).toHaveLength(1);
-    expect(out[0]?.id).toBe("7");
-    expect(out[0]?.aggregateId).toBe("o-7");
-
-    const sql = lockingSelect(pool)?.sql;
-    expect(sql).toMatch(/NOT EXISTS/);
-    expect(sql).toMatch(/earlier\.aggregate_id = o\.aggregate_id/);
-    expect(sql).toMatch(/earlier\.status IN \(0, 1, 3\)/);
+    expect(out.map((r) => [r.id, r.aggregateId])).toEqual([["7", "o-7"]]);
+    expect(pool.calls).toHaveLength(1);
+    const read = pool.calls[0];
+    expect(read?.sql).toMatch(/NOT EXISTS/);
+    expect(read?.sql).toMatch(/earlier\.aggregate_id = o\.aggregate_id/);
+    expect(read?.sql).toMatch(/earlier\.status IN \(0, 1, 3\)/);
+    expect(read?.sql).not.toMatch(/FOR UPDATE/);
+    // Twice the batch, so that relays which read the same heads can share them.
+    expect(read?.values).toEqual([TIMEOUT_US, 84]);
   });
 
-  it("checks the head again after locking, and claims only the rows that pass", async () => {
-    const pool = new FakePool({
-      // Rows 7 and 8 were locked, but 8 turned out to have an unfinished sibling.
-      connectionResponder: claimResponder([{ id: 7 }, { id: 8 }], [{ ...sampleRow, status: 0 }]),
-    });
+  it("locks the heads by primary key and claims only those that are free and still due", async () => {
+    // Heads 7 and 8 were read, but another relay holds or finished 8.
+    const pool = claimPool([[7, 8]], [[{ ...sampleRow, status: 0 }]]);
     const out = await new MysqlStore({ pool }).claimBatch(10);
 
-    const [, , secondLook, update] = pool.connection.calls;
-    expect(secondLook?.sql).toMatch(/NOT EXISTS/);
-    expect(secondLook?.sql).not.toMatch(/FOR UPDATE/);
-    expect(secondLook?.values).toEqual([[7, 8]]);
-    expect(update?.sql).toMatch(/^UPDATE/);
+    const [lock, update] = pool.connection.calls;
+    expect(lock?.sql).toMatch(/FROM `outbox` o FORCE INDEX \(PRIMARY\)/);
+    expect(lock?.sql).toMatch(/o\.status = 0/);
+    expect(lock?.sql).toMatch(/FOR UPDATE SKIP LOCKED/);
+    expect(lock?.values).toEqual([[7, 8], TIMEOUT_US, 10]);
+    expect(update?.sql).toMatch(/^UPDATE `outbox` FORCE INDEX \(PRIMARY\)/);
     expect(update?.values).toEqual([[7]]);
     expect(out.map((r) => [r.id, r.status])).toEqual([["7", "processing"]]);
   });
 
-  it("claims nothing (and skips the UPDATE) when no locked row passes the second check", async () => {
-    const pool = new FakePool({ connectionResponder: claimResponder([{ id: 8 }], []) });
-    expect(await new MysqlStore({ pool }).claimBatch(10)).toEqual([]);
-    expect(pool.connection.calls.some((c) => /^\s*UPDATE/.test(c.sql))).toBe(false);
-    expect(pool.connection.events).toEqual([READ_COMMITTED, "begin", "commit"]);
-    expect(pool.connection.released).toBe(true);
+  it("reads past the heads that other relays took", async () => {
+    const pool = claimPool([[1, 2], [7]], [[], [sampleRow]]);
+    const out = await new MysqlStore({ pool }).claimBatch(2);
+
+    expect(out.map((r) => r.id)).toEqual(["7"]);
+    expect(pool.calls[0]?.sql).not.toMatch(/NOT IN/);
+    expect(pool.calls[1]?.sql).toMatch(/o\.id NOT IN \(\?\)/);
+    expect(pool.calls[1]?.values).toEqual([TIMEOUT_US, [1, 2], 4]);
+    // The lost round changed nothing.
+    expect(pool.connection.calls.filter((c) => /^UPDATE/.test(c.sql))).toHaveLength(1);
   });
 
-  it("opens a READ COMMITTED transaction, commits on success, and releases the connection", async () => {
-    const pool = new FakePool({
-      connectionResponder: claimResponder([{ id: 7 }], [sampleRow]),
-    });
-    const store = new MysqlStore({ pool });
-    await store.claimBatch(10);
+  it("gives up after ten rounds without a free row", async () => {
+    const pool = claimPool(Array.from({ length: 50 }, (_, i) => [i]), []);
+    expect(await new MysqlStore({ pool }).claimBatch(1)).toEqual([]);
+    expect(pool.calls).toHaveLength(10);
+  });
 
-    expect(pool.connection.events).toEqual([READ_COMMITTED, "begin", "commit"]);
+  it("never lists 1000 ids or more, which MariaDB would turn into a join", async () => {
+    const pool = claimPool([[7]], [[sampleRow]]);
+    await new MysqlStore({ pool }).claimBatch(5_000);
+    expect(pool.calls[0]?.values).toEqual([TIMEOUT_US, 999]);
+  });
+
+  it("commits on success and releases the connection", async () => {
+    const pool = claimPool([[7]], [[sampleRow]]);
+    await new MysqlStore({ pool }).claimBatch(10);
+    expect(pool.connection.events).toEqual(["begin", "commit"]);
     expect(pool.connection.released).toBe(true);
   });
 
   it("rolls back and releases the connection when a step throws", async () => {
     const pool = new FakePool({
+      poolResponder: () => [{ id: 7 }],
       connectionResponder: (sql) => {
         if (/^\s*UPDATE\s/i.test(sql)) throw new Error("boom");
-        return claimResponder([{ id: 7 }], [sampleRow])(sql);
+        return [sampleRow];
       },
     });
     const store = new MysqlStore({ pool });
     await expect(store.claimBatch(10)).rejects.toThrow(/boom/);
-    expect(pool.connection.events).toEqual([READ_COMMITTED, "begin", "rollback"]);
+    expect(pool.connection.events).toEqual(["begin", "rollback"]);
     expect(pool.connection.released).toBe(true);
   });
 
-  it("returns an empty array (and skips UPDATE) when no rows are due", async () => {
-    const pool = new FakePool({
-      connectionResponder: claimResponder([], []),
-    });
-    const store = new MysqlStore({ pool });
-    const out = await store.claimBatch(10);
-
-    expect(out).toEqual([]);
-    // SET TRANSACTION and the locking SELECT; no second look, no UPDATE.
-    expect(pool.connection.calls).toHaveLength(2);
-    expect(pool.connection.events).toEqual([READ_COMMITTED, "begin", "commit"]);
+  it("opens no transaction when no rows are due", async () => {
+    const pool = claimPool([], []);
+    expect(await new MysqlStore({ pool }).claimBatch(10)).toEqual([]);
+    expect(pool.calls).toHaveLength(1);
+    expect(pool.connection.events).toEqual([]);
   });
 
   it("excludes pending(0) rows when claimFailedOnly is set", async () => {
-    const pool = new FakePool({
-      connectionResponder: claimResponder([], []),
-    });
+    const pool = claimPool([[7]], [[sampleRow]]);
     const store = new MysqlStore({ pool, claimFailedOnly: true });
     await store.claimBatch(10);
 
-    const first = lockingSelect(pool)?.sql;
-    // The pendingClause `o.status = 0 OR ` must not appear when claimFailedOnly.
-    expect(first).not.toMatch(/o\.status = 0 OR/);
-    // The failed(3) branch must still be there.
-    expect(first).toMatch(/o\.status = 3/);
-  });
-
-  it("passes batchSize as the LIMIT parameter", async () => {
-    const pool = new FakePool({
-      connectionResponder: claimResponder([], []),
-    });
-    const store = new MysqlStore({ pool });
-    await store.claimBatch(42);
-
-    const values = lockingSelect(pool)?.values;
-    expect(values?.[1]).toBe(42); // [reaperCutoff, batchSize]
+    // Both the read and the re-check under the lock.
+    for (const sql of [pool.calls[0]?.sql, pool.connection.calls[0]?.sql]) {
+      expect(sql).not.toMatch(/o\.status = 0 OR/);
+      expect(sql).toMatch(/o\.status = 3/);
+    }
   });
 });
 
@@ -501,9 +488,9 @@ describe("MysqlStore.purgeDone", () => {
   it("loops in batchSize chunks until a short batch comes back", async () => {
     const pool = new FakePool({ poolResponder: purgeResponder(2500) });
     const store = new MysqlStore({ pool });
-    const total = await store.purgeDone({ olderThanMs: 1000, batchSize: 1000 });
+    const total = await store.purgeDone({ olderThanMs: 1000, batchSize: 900 });
     expect(total).toBe(2500);
-    // 1000 + 1000 + 500 = three iterations (SELECT + DELETE), the last being the short batch.
+    // 900 + 900 + 700 = three iterations (SELECT + DELETE), the last being the short batch.
     expect(pool.calls).toHaveLength(6);
   });
 
@@ -512,11 +499,19 @@ describe("MysqlStore.purgeDone", () => {
     const store = new MysqlStore({ pool });
     const total = await store.purgeDone({
       olderThanMs: 1000,
-      batchSize: 1000,
+      batchSize: 900,
       maxRows: 1500,
     });
-    // After the second batch, total=2000 which is >= maxRows(1500), so we stop.
-    expect(total).toBe(2000);
+    // After the second batch, total=1800 which is >= maxRows(1500), so we stop.
+    expect(total).toBe(1800);
+  });
+
+  it("never lists 1000 ids or more, which MariaDB would turn into a join", async () => {
+    const pool = new FakePool({ poolResponder: purgeResponder(2500) });
+    const total = await new MysqlStore({ pool }).purgeDone({ olderThanMs: 1000, batchSize: 5000 });
+    expect(total).toBe(2500);
+    const lists = pool.calls.filter((c) => /^\s*DELETE/.test(c.sql)).map((c) => c.values?.[0] as unknown[]);
+    expect(lists.map((ids) => ids.length)).toEqual([999, 999, 502]);
   });
 
   it("reads done ids without locks, then deletes them by primary key", async () => {

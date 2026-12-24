@@ -18,10 +18,6 @@ Provides:
 
 - **MySQL 8.0.1+** or **MariaDB 10.6+** (needs `FOR UPDATE SKIP LOCKED`)
 - **InnoDB** storage engine (default)
-- If the binary log is on: `binlog_format` **ROW** (the MySQL default) or
-  **MIXED** (the MariaDB default). The claim runs in `READ COMMITTED`, and a
-  server set to `STATEMENT` rejects it with error 1665
-  (`ER_BINLOG_STMT_MODE_AND_ROW_ENGINE`).
 - Node.js **18+**
 
 > Older MySQL versions don't support `SKIP LOCKED` — concurrent relays would
@@ -95,12 +91,18 @@ process.on("SIGTERM", () => relay.stop());
 
 ### How the claim works
 
-`claimBatch` runs one short `READ COMMITTED` transaction: it locks the due rows,
-checks again in a new statement that each one is still the head of its
-aggregate, and marks only those as `processing`. The second check matters
-because the locking `SELECT` can see a row that was committed during its scan
-and miss an earlier row of the same aggregate. The isolation level applies to
-that transaction only; your pool's connections keep their own.
+`claimBatch` first reads which rows are due and the head of their aggregate,
+without locking anything. A short transaction then locks those rows by primary
+key with `FOR UPDATE SKIP LOCKED`, checks that they are still due, and marks
+them as `processing`. If other relays took all of them, it reads the next ones.
+
+The two steps are separate on purpose. A single locking `SELECT` that scans for
+due rows can see a row that was committed during its scan and miss an earlier
+row of the same aggregate. Its scan also takes locks that deadlock with your
+`enqueue` transactions and with other relays. Locks by primary key do neither.
+
+The price shows only when thousands of rows wait behind a failed one while
+several relays run: they read the same heads and compete for them.
 
 ## Binlog streaming (CDC) mode
 
@@ -293,6 +295,9 @@ your own cron):
 ```ts
 await store.purgeDone({ olderThanMs: 7 * 24 * 60 * 60 * 1000 }); // 7 days
 ```
+
+It deletes at most 999 rows per statement, also when `batchSize` is higher:
+MariaDB can scan and lock the whole table for a longer id list.
 
 📖 **Full documentation:** [github.com/Eventferry/eventferry](https://github.com/Eventferry/eventferry#readme)
 

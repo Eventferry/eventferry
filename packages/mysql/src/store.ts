@@ -27,7 +27,7 @@ export interface MysqlQueryable {
 
 /**
  * Minimal mysql2/promise PoolConnection surface used by {@link MysqlStore.claimBatch}
- * for its internal `BEGIN ... SELECT FOR UPDATE SKIP LOCKED ... SELECT ... UPDATE ... COMMIT`
+ * for its internal `BEGIN ... SELECT FOR UPDATE SKIP LOCKED ... UPDATE ... COMMIT`
  * dance — MySQL has no `RETURNING`, so we cannot fold the claim into a single
  * statement the way the Postgres adapter does.
  */
@@ -76,13 +76,20 @@ export interface MysqlStoreOptions {
 export interface PurgeDoneOptions {
   /** Delete `done` rows whose processed_at is older than this (milliseconds). */
   olderThanMs: number;
-  /** Rows deleted per batch. Default 1000. */
+  /** Rows deleted per batch, at most 999 (also the default). */
   batchSize?: number;
   /** Optional cap on the total rows deleted in this call. */
   maxRows?: number;
 }
 
 const DEFAULT_CLAIM_TIMEOUT_MS = 60_000;
+/** How often one claim reads past heads that other relays took before it returns empty. */
+const MAX_CLAIM_ROUNDS = 10;
+/**
+ * Longest id list in a locking statement. MariaDB turns an IN list of 1000 or
+ * more into a join, and that may scan the table and lock every row.
+ */
+const MAX_IDS = 999;
 const PROCESSING = OUTBOX_STATUS_CODE.processing;
 const DONE = OUTBOX_STATUS_CODE.done;
 
@@ -145,28 +152,31 @@ export class MysqlStore implements OutboxStore {
   }
 
   /**
-   * Claim up to `batchSize` due rows using FOR UPDATE SKIP LOCKED so that
-   * concurrent relay instances never contend for the same rows. Claimed
-   * rows are flipped to status=processing(1) and stamped with claimed_at.
+   * Claim up to `batchSize` due rows. Claimed rows are flipped to
+   * status=processing(1) and stamped with claimed_at. Concurrent relays never
+   * claim the same row and never wait for each other.
    *
-   * MySQL has no `RETURNING`, so the claim is a three-step transaction:
+   * MySQL has no `RETURNING`, and one locking SELECT over the due rows is not
+   * safe, so a claim takes three steps:
    *
-   *   1. SELECT due ids FOR UPDATE SKIP LOCKED — the locks are held until COMMIT.
-   *   2. SELECT the locked rows, checking again that each is the head of its
-   *      aggregate. Step 1 reads the latest version of the rows it locks, but
-   *      its nested NOT EXISTS reads a snapshot. When two rows of one aggregate
-   *      commit during the scan, step 1 can take the second without seeing the
-   *      first. A new statement sees both.
-   *   3. UPDATE ... WHERE id IN (...) — flip status + claimed_at of the rows that
-   *      passed. The others stay as they were and are unlocked at COMMIT.
+   *   1. SELECT the due heads of the aggregates, without locks. One statement
+   *      reads one snapshot, so it never returns two rows of one aggregate.
+   *   2. SELECT those rows by primary key FOR UPDATE SKIP LOCKED, checking again
+   *      that they are due: another relay may have been faster. A head stays one
+   *      until it is done or dead, as long as the rows of an aggregate commit in
+   *      id order, so that needs no second check.
+   *   3. UPDATE the locked rows by primary key, then COMMIT.
    *
-   * The transaction runs in READ COMMITTED, for two reasons. Step 2 needs a
-   * fresh snapshot, which REPEATABLE READ does not give it. And under
-   * REPEATABLE READ step 1 also locks the gaps it scans, which deadlocks with
-   * concurrent `enqueue` inserts. Never drop step 2 and keep READ COMMITTED:
-   * alone it makes the snapshot race more likely. A server that writes a
-   * binlog with `binlog_format=STATEMENT` rejects step 3 (error 1665); ROW and
-   * MIXED work.
+   * Relays that read at the same time get the same heads. Step 1 therefore
+   * reads twice the batch, and if all of them are taken it reads the next ones.
+   *
+   * Do not fold step 1 into step 2. A locking SELECT that scans for due rows
+   *   - sees rows newer than the snapshot of its own NOT EXISTS, and so claims
+   *     two rows of one aggregate;
+   *   - locks the gaps it scans under REPEATABLE READ, which deadlocks with
+   *     concurrent `enqueue` inserts;
+   *   - deadlocks on MariaDB with a claim that moves its rows in (status, id);
+   *   - fails with ER_CHECKREAD under MariaDB's `innodb_snapshot_isolation`.
    *
    * Strict per-aggregate ordering is enforced by only claiming a row when it
    * is the *head* of its aggregate — i.e. no earlier row (lower id) for the
@@ -188,71 +198,87 @@ export class MysqlStore implements OutboxStore {
    * addition + a custom claim path). Throughput trades for engine support.
    */
   async claimBatch(batchSize: number): Promise<OutboxRecord[]> {
-    const conn = await this.pool.getConnection();
-    try {
-      // Without SESSION this covers the next transaction only, so the
-      // connection goes back to the caller's pool with its own isolation level.
-      await conn.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-      await conn.beginTransaction();
+    const passed: Array<OutboxRow["id"]> = [];
+    for (let round = 0; round < MAX_CLAIM_ROUNDS; round += 1) {
+      const heads = await this.readDueHeads(Math.min(batchSize * 2, MAX_IDS), passed);
+      if (heads.length === 0) return [];
+      const claimed = await this.claimRows(heads, batchSize);
+      if (claimed.length > 0) return claimed;
+      passed.push(...heads);
+    }
+    return [];
+  }
 
-      // The reaper window cutoff is computed SERVER-SIDE
-      // (`DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)`). Sending a JS Date as a
-      // bound value goes through mysql2's local-time serialiser, while NOW(3)
-      // returns the connection's clock; the two can drift by the host's TZ
-      // offset and the reaper fires (or fails to fire) at the wrong instant.
-      // Server-side INTERVAL sidesteps that entirely.
-      const pendingClause = this.claimFailedOnly ? "" : "o.status = 0 OR ";
+  /**
+   * SQL condition for a row `o` that may be claimed now. Binds one value: the
+   * claim timeout in microseconds.
+   *
+   * The reaper window cutoff is computed SERVER-SIDE
+   * (`DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)`). Sending a JS Date as a
+   * bound value goes through mysql2's local-time serialiser, while NOW(3)
+   * returns the connection's clock; the two can drift by the host's TZ
+   * offset and the reaper fires (or fails to fire) at the wrong instant.
+   * Server-side INTERVAL sidesteps that entirely.
+   */
+  private isDue(): string {
+    const pendingClause = this.claimFailedOnly ? "" : "o.status = 0 OR ";
+    return `(
+              ${pendingClause}(o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW(3)))
+           OR (o.status = 1 AND o.claimed_at IS NOT NULL
+                 AND o.claimed_at <= DATE_SUB(NOW(3), INTERVAL ? MICROSECOND))
+        )`;
+  }
 
-      const isHead = `NOT EXISTS (
+  /** Ids of due rows with no earlier unfinished row of their aggregate, minus `passed`. */
+  private async readDueHeads(
+    limit: number,
+    passed: Array<OutboxRow["id"]>,
+  ): Promise<Array<OutboxRow["id"]>> {
+    const [rows] = await this.pool.query(
+      `SELECT o.id
+         FROM \`${this.table}\` o
+        WHERE ${this.isDue()}
+          AND NOT EXISTS (
               SELECT 1
               FROM \`${this.table}\` earlier
               WHERE earlier.aggregate_id = o.aggregate_id
                 AND earlier.id < o.id
                 AND earlier.status IN (0, 1, 3)
-        )`;
-
-      const selectDue = `
-        SELECT o.id
-        FROM \`${this.table}\` o
-        WHERE (
-              ${pendingClause}(o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW(3)))
-           OR (o.status = 1 AND o.claimed_at IS NOT NULL
-                 AND o.claimed_at <= DATE_SUB(NOW(3), INTERVAL ? MICROSECOND))
-        )
-        AND ${isHead}
+          )
+          ${passed.length > 0 ? "AND o.id NOT IN (?)" : ""}
         ORDER BY o.id
-        LIMIT ?
-        FOR UPDATE SKIP LOCKED
-      `;
-      const [dueRows] = await conn.query(selectDue, [
-        this.claimTimeoutMs * 1000,
-        batchSize,
-      ]);
-      const lockedIds = (dueRows as Array<Pick<OutboxRow, "id">>).map((r) => r.id);
+        LIMIT ?`,
+      [this.claimTimeoutMs * 1000, ...(passed.length > 0 ? [passed] : []), limit],
+    );
+    return (rows as Array<Pick<OutboxRow, "id">>).map((r) => r.id);
+  }
 
-      if (lockedIds.length === 0) {
-        await conn.commit();
-        return [];
-      }
+  /** Lock and flip up to `limit` of `ids` that no other relay holds and that are still due. */
+  private async claimRows(ids: Array<OutboxRow["id"]>, limit: number): Promise<OutboxRecord[]> {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
 
       // JSON columns are read as text: mysql2 auto-parses MySQL 8 JSON but
       // not MariaDB's LONGTEXT alias, and rowToRecord must parse exactly once.
-      const [headRows] = await conn.query(
+      const [locked] = await conn.query(
         `SELECT o.id, o.message_id, o.aggregate_type, o.aggregate_id, o.topic, o.\`key\`,
                 CAST(o.payload AS CHAR) AS payload, CAST(o.headers AS CHAR) AS headers,
                 o.trace_id, o.status, o.attempts, o.next_retry_at,
                 o.created_at, o.processed_at
-           FROM \`${this.table}\` o
+           FROM \`${this.table}\` o FORCE INDEX (PRIMARY)
           WHERE o.id IN (?)
-            AND ${isHead}
-          ORDER BY o.id`,
-        [lockedIds],
+            AND ${this.isDue()}
+          ORDER BY o.id
+          LIMIT ?
+          FOR UPDATE SKIP LOCKED`,
+        [ids, this.claimTimeoutMs * 1000, limit],
       );
-      const rows = headRows as OutboxRow[];
+      const rows = locked as OutboxRow[];
 
       if (rows.length > 0) {
         await conn.query(
-          `UPDATE \`${this.table}\` SET status = ${PROCESSING}, claimed_at = NOW(3) WHERE id IN (?)`,
+          `UPDATE \`${this.table}\` FORCE INDEX (PRIMARY) SET status = ${PROCESSING}, claimed_at = NOW(3) WHERE id IN (?)`,
           [rows.map((r) => r.id)],
         );
       }
@@ -325,7 +351,7 @@ export class MysqlStore implements OutboxStore {
    * post-mortem.
    */
   async purgeDone(opts: PurgeDoneOptions): Promise<number> {
-    const batchSize = opts.batchSize ?? 1000;
+    const batchSize = Math.min(opts.batchSize ?? MAX_IDS, MAX_IDS);
     let total = 0;
     for (;;) {
       // Same TZ-safety as claimBatch: compute the cutoff server-side via
