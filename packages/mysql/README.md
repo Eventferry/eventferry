@@ -18,6 +18,10 @@ Provides:
 
 - **MySQL 8.0.1+** or **MariaDB 10.6+** (needs `FOR UPDATE SKIP LOCKED`)
 - **InnoDB** storage engine (default)
+- If the binary log is on: `binlog_format` **ROW** (the MySQL default) or
+  **MIXED** (the MariaDB default). The claim runs in `READ COMMITTED`, and a
+  server set to `STATEMENT` rejects it with error 1665
+  (`ER_BINLOG_STMT_MODE_AND_ROW_ENGINE`).
 - Node.js **18+**
 
 > Older MySQL versions don't support `SKIP LOCKED` — concurrent relays would
@@ -88,6 +92,15 @@ const relay = new Relay({ store, publisher, dlq: { topic: "orders.dlq" } });
 await relay.start();
 process.on("SIGTERM", () => relay.stop());
 ```
+
+### How the claim works
+
+`claimBatch` runs one short `READ COMMITTED` transaction: it locks the due rows,
+checks again in a new statement that each one is still the head of its
+aggregate, and marks only those as `processing`. The second check matters
+because the locking `SELECT` can see a row that was committed during its scan
+and miss an earlier row of the same aggregate. The isolation level applies to
+that transaction only; your pool's connections keep their own.
 
 ## Binlog streaming (CDC) mode
 
@@ -186,7 +199,7 @@ attempt and the relay stops; see
 
 ## Running on an older engine
 
-`MysqlStore` requires `SELECT ... FOR UPDATE SKIP LOCKED` — MySQL 8.0.1+ or MariaDB 10.6+. On older engines (MySQL 5.7, MariaDB <10.6), the built-in `claimBatch` would serialize concurrent relays on the same rows, which defeats the purpose of running more than one. For shops stuck on a legacy engine, the supported workaround is the **claim-token pattern** below — proven, but not bundled because it requires a small schema addition and a different claim path.
+`MysqlStore` requires `SELECT ... FOR UPDATE SKIP LOCKED` — MySQL 8.0.1+ or MariaDB 10.6+. On older engines (MySQL 5.7, MariaDB <10.6), the built-in `claimBatch` would serialize concurrent relays on the same rows, which defeats the purpose of running more than one. For shops stuck on a legacy engine, the supported workaround is the **claim-token pattern** below. It is not bundled because it requires a small schema addition and a different claim path.
 
 ### Schema addition
 
@@ -258,7 +271,8 @@ async function claimBatchLegacy(pool, table, batchSize, claimTimeoutMs = 60_000)
 ### Caveats
 
 - **Throughput** — UPDATE-based claim serializes briefly under concurrent claimers. Fine for low-to-mid hundreds of events/sec. For heavy traffic, upgrade the engine.
-- **Correctness** — Race-free. The UPDATE's row-locking acquires exclusive locks on the targeted rows; concurrent claim losers re-evaluate the subquery on their next attempt and pick up different rows.
+- **Isolation level** — Run the claim under `REPEATABLE READ` (the default). There the subquery takes locks, so two relays cannot claim the same row. Under `READ COMMITTED` it takes none, and relays do claim the same rows twice (measured on MySQL 8.0 and MariaDB 10.11).
+- **Deadlocks** — Those locks also cover the gaps new rows go into, so the claim deadlocks with your own transactions that call `enqueue`. Under a heavy insert load more than half of them failed with `ER_LOCK_DEADLOCK` (same two engines). Retry the whole transaction on that error, and the claim and `markDone` too.
 - **Maintenance** — Not covered by the package's test suite. If you ship this in production, integration-test it against your engine version.
 
 This pattern is referenced from the [roadmap](https://github.com/Eventferry/eventferry/blob/main/ROADMAP.md#mysql--mariadb--eventferrymysql--shipped) under "documented fallback for older engines."

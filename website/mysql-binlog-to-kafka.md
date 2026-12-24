@@ -11,7 +11,7 @@ To be clear about scope: the binlog relay tails **your outbox table only**, not 
 
 One important limit: the binlog relay does **not persist its binlog position yet**. Without `startPosition` it starts at the end of the binlog on every start, so rows written while it was down stay `pending` until a polling pass drains them. See [Position persistence](#position-persistence-and-restarts).
 
-Requirements: MySQL 8.0.1+ or MariaDB 10.6+, InnoDB, Node.js 18+.
+Requirements: MySQL 8.0.1+ or MariaDB 10.6+, InnoDB, Node.js 18+. If the binary log is on, `binlog_format` must be `ROW` (the MySQL default) or `MIXED` (the MariaDB default): the claim runs in `READ COMMITTED`, and a server set to `STATEMENT` rejects it with error 1665.
 
 ---
 
@@ -142,9 +142,12 @@ The `conn` you pass to `enqueue` is **your own transactional connection**. The o
 
 ## The claim query
 
-Same shape as Postgres, MySQL flavor. MySQL has no `RETURNING`, so `claimBatch` runs a short transaction in three steps: select the due ids with `FOR UPDATE SKIP LOCKED` (the locks are held until commit), flip them to `processing` and stamp `claimed_at`, then read the rows back.
+Same shape as Postgres, MySQL flavor. MySQL has no `RETURNING`, so `claimBatch` runs a short `READ COMMITTED` transaction in three steps: lock the due ids with `FOR UPDATE SKIP LOCKED` (the locks are held until commit), read the locked rows while checking again that each is the head of its aggregate, then flip those to `processing` and stamp `claimed_at`.
 
 ```sql
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;            -- this transaction only
+START TRANSACTION;
+
 SELECT o.id
 FROM `outbox` o
 WHERE (
@@ -163,11 +166,26 @@ ORDER BY o.id
 LIMIT ?
 FOR UPDATE SKIP LOCKED;
 
+SELECT o.id, o.message_id, ...                             -- the locked ids that are still heads
+FROM `outbox` o
+WHERE o.id IN (?)
+AND NOT EXISTS (
+      SELECT 1 FROM `outbox` earlier
+      WHERE earlier.aggregate_id = o.aggregate_id
+        AND earlier.id < o.id
+        AND earlier.status IN (0, 1, 3)
+)
+ORDER BY o.id;
+
 UPDATE `outbox` SET status = 1, claimed_at = NOW(3) WHERE id IN (?);
+
+COMMIT;
 ```
 
 - **The reaper cutoff is computed by the database** (`NOW(3)` and `DATE_SUB`), never by the application. This avoids a real failure mode where a JS `Date` passes through `mysql2`'s local-time serialisation and drifts from the server's clock, which would stall the reaper or trigger it too eagerly.
 - The `NOT EXISTS` clause gives strict per-aggregate ordering: a row is claimable only when no earlier row of the same aggregate is still `pending`, `processing` or `failed`. `done` and `dead` rows do not block.
+- The clause runs twice on purpose. The locking `SELECT` reads the latest version of the rows it locks, but its subquery reads a snapshot. If two rows of one aggregate commit during the scan, it can lock the second without seeing the first. The next statement sees both and drops the second, which stays `pending` for a later claim.
+- `READ COMMITTED` gives that second statement a fresh snapshot, and it takes no gap locks, so claims do not deadlock with your `enqueue` inserts.
 - `SKIP LOCKED` means parallel relays never block each other and never double-claim.
 
 ---

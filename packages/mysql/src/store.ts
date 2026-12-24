@@ -27,7 +27,7 @@ export interface MysqlQueryable {
 
 /**
  * Minimal mysql2/promise PoolConnection surface used by {@link MysqlStore.claimBatch}
- * for its internal `BEGIN ... SELECT FOR UPDATE SKIP LOCKED ... UPDATE ... COMMIT`
+ * for its internal `BEGIN ... SELECT FOR UPDATE SKIP LOCKED ... SELECT ... UPDATE ... COMMIT`
  * dance — MySQL has no `RETURNING`, so we cannot fold the claim into a single
  * statement the way the Postgres adapter does.
  */
@@ -152,8 +152,21 @@ export class MysqlStore implements OutboxStore {
    * MySQL has no `RETURNING`, so the claim is a three-step transaction:
    *
    *   1. SELECT due ids FOR UPDATE SKIP LOCKED — the locks are held until COMMIT.
-   *   2. UPDATE ... WHERE id IN (...) — atomically flip status + claimed_at.
-   *   3. SELECT * WHERE id IN (...) — read the (now updated) rows back.
+   *   2. SELECT the locked rows, checking again that each is the head of its
+   *      aggregate. Step 1 reads the latest version of the rows it locks, but
+   *      its nested NOT EXISTS reads a snapshot. When two rows of one aggregate
+   *      commit during the scan, step 1 can take the second without seeing the
+   *      first. A new statement sees both.
+   *   3. UPDATE ... WHERE id IN (...) — flip status + claimed_at of the rows that
+   *      passed. The others stay as they were and are unlocked at COMMIT.
+   *
+   * The transaction runs in READ COMMITTED, for two reasons. Step 2 needs a
+   * fresh snapshot, which REPEATABLE READ does not give it. And under
+   * REPEATABLE READ step 1 also locks the gaps it scans, which deadlocks with
+   * concurrent `enqueue` inserts. Never drop step 2 and keep READ COMMITTED:
+   * alone it makes the snapshot race more likely. A server that writes a
+   * binlog with `binlog_format=STATEMENT` rejects step 3 (error 1665); ROW and
+   * MIXED work.
    *
    * Strict per-aggregate ordering is enforced by only claiming a row when it
    * is the *head* of its aggregate — i.e. no earlier row (lower id) for the
@@ -177,6 +190,9 @@ export class MysqlStore implements OutboxStore {
   async claimBatch(batchSize: number): Promise<OutboxRecord[]> {
     const conn = await this.pool.getConnection();
     try {
+      // Without SESSION this covers the next transaction only, so the
+      // connection goes back to the caller's pool with its own isolation level.
+      await conn.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
       await conn.beginTransaction();
 
       // The reaper window cutoff is computed SERVER-SIDE
@@ -187,6 +203,14 @@ export class MysqlStore implements OutboxStore {
       // Server-side INTERVAL sidesteps that entirely.
       const pendingClause = this.claimFailedOnly ? "" : "o.status = 0 OR ";
 
+      const isHead = `NOT EXISTS (
+              SELECT 1
+              FROM \`${this.table}\` earlier
+              WHERE earlier.aggregate_id = o.aggregate_id
+                AND earlier.id < o.id
+                AND earlier.status IN (0, 1, 3)
+        )`;
+
       const selectDue = `
         SELECT o.id
         FROM \`${this.table}\` o
@@ -195,13 +219,7 @@ export class MysqlStore implements OutboxStore {
            OR (o.status = 1 AND o.claimed_at IS NOT NULL
                  AND o.claimed_at <= DATE_SUB(NOW(3), INTERVAL ? MICROSECOND))
         )
-        AND NOT EXISTS (
-              SELECT 1
-              FROM \`${this.table}\` earlier
-              WHERE earlier.aggregate_id = o.aggregate_id
-                AND earlier.id < o.id
-                AND earlier.status IN (0, 1, 3)
-        )
+        AND ${isHead}
         ORDER BY o.id
         LIMIT ?
         FOR UPDATE SKIP LOCKED
@@ -210,35 +228,37 @@ export class MysqlStore implements OutboxStore {
         this.claimTimeoutMs * 1000,
         batchSize,
       ]);
-      const ids = (dueRows as Array<{ id: number | string | bigint }>).map(
-        (r) => r.id,
-      );
+      const lockedIds = (dueRows as Array<Pick<OutboxRow, "id">>).map((r) => r.id);
 
-      if (ids.length === 0) {
+      if (lockedIds.length === 0) {
         await conn.commit();
         return [];
       }
 
-      await conn.query(
-        `UPDATE \`${this.table}\` SET status = ${PROCESSING}, claimed_at = NOW(3) WHERE id IN (?)`,
-        [ids],
-      );
-
       // JSON columns are read as text: mysql2 auto-parses MySQL 8 JSON but
       // not MariaDB's LONGTEXT alias, and rowToRecord must parse exactly once.
-      const [rows] = await conn.query(
-        `SELECT id, message_id, aggregate_type, aggregate_id, topic, \`key\`,
-                CAST(payload AS CHAR) AS payload, CAST(headers AS CHAR) AS headers,
-                trace_id, status, attempts, next_retry_at,
-                created_at, processed_at
-           FROM \`${this.table}\`
-          WHERE id IN (?)
-          ORDER BY id`,
-        [ids],
+      const [headRows] = await conn.query(
+        `SELECT o.id, o.message_id, o.aggregate_type, o.aggregate_id, o.topic, o.\`key\`,
+                CAST(o.payload AS CHAR) AS payload, CAST(o.headers AS CHAR) AS headers,
+                o.trace_id, o.status, o.attempts, o.next_retry_at,
+                o.created_at, o.processed_at
+           FROM \`${this.table}\` o
+          WHERE o.id IN (?)
+            AND ${isHead}
+          ORDER BY o.id`,
+        [lockedIds],
       );
+      const rows = headRows as OutboxRow[];
+
+      if (rows.length > 0) {
+        await conn.query(
+          `UPDATE \`${this.table}\` SET status = ${PROCESSING}, claimed_at = NOW(3) WHERE id IN (?)`,
+          [rows.map((r) => r.id)],
+        );
+      }
 
       await conn.commit();
-      return (rows as unknown as OutboxRow[]).map(rowToRecord);
+      return rows.map((r) => rowToRecord({ ...r, status: PROCESSING }));
     } catch (err) {
       try {
         await conn.rollback();
@@ -253,8 +273,11 @@ export class MysqlStore implements OutboxStore {
 
   async markDone(recordIds: string[]): Promise<void> {
     if (recordIds.length === 0) return;
+    // On a small table the optimizer prefers a full scan, which locks every row
+    // and gap under REPEATABLE READ and deadlocks with claims. The hint keeps
+    // the locks to the rows named here.
     await this.pool.query(
-      `UPDATE \`${this.table}\` SET status = ${DONE}, processed_at = NOW(3) WHERE id IN (?)`,
+      `UPDATE \`${this.table}\` FORCE INDEX (PRIMARY) SET status = ${DONE}, processed_at = NOW(3) WHERE id IN (?)`,
       [recordIds],
     );
   }
@@ -307,14 +330,26 @@ export class MysqlStore implements OutboxStore {
     for (;;) {
       // Same TZ-safety as claimBatch: compute the cutoff server-side via
       // INTERVAL so the comparison never drifts vs the host's local time.
-      const [result] = await this.pool.query(
-        `DELETE FROM \`${this.table}\`
+      //
+      // Read the ids without locks, then delete by primary key. One ranged
+      // DELETE would lock rows and gaps that claims and markDone need, and
+      // deadlock with them. A done row never changes again, so the ids stay valid.
+      const [rows] = await this.pool.query(
+        `SELECT id
+           FROM \`${this.table}\`
           WHERE status = ${DONE}
             AND processed_at IS NOT NULL
             AND processed_at < DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)
           ORDER BY id
           LIMIT ?`,
         [opts.olderThanMs * 1000, batchSize],
+      );
+      const ids = (rows as Array<Pick<OutboxRow, "id">>).map((r) => r.id);
+      if (ids.length === 0) break;
+
+      const [result] = await this.pool.query(
+        `DELETE o FROM \`${this.table}\` o FORCE INDEX (PRIMARY) WHERE o.id IN (?) AND o.status = ${DONE}`,
+        [ids],
       );
       const deleted = (result as { affectedRows?: number }).affectedRows ?? 0;
       total += deleted;
