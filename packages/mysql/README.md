@@ -101,8 +101,9 @@ due rows can see a row that was committed during its scan and miss an earlier
 row of the same aggregate. Its scan also takes locks that deadlock with your
 `enqueue` transactions and with other relays. Locks by primary key do neither.
 
-The price shows only when thousands of rows wait behind a failed one while
-several relays run: they read the same heads and compete for them.
+The price shows on MySQL when thousands of rows wait behind a failed one and
+several relays run. Every relay then reads past all of those rows on its own, so
+claims take longer. Fewer relays help, and so does clearing the failed row.
 
 ## Binlog streaming (CDC) mode
 

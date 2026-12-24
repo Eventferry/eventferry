@@ -9,4 +9,4 @@
 - **MariaDB with `innodb_snapshot_isolation=ON`**, the default in MariaDB 11.8: claims often failed with error 1020, "Record has changed since last read". They no longer do.
 - **`markDone` and `purgeDone`.** `markDone` could lock a whole small table, and `purgeDone` locked every row and gap it scanned; both deadlocked with claims. They now lock only the rows they change. `purgeDone` deletes at most 999 rows per statement, also when `batchSize` is higher.
 
-The table does not change, and old and new relays can share it. The fixes only cover upgraded relays, so upgrade all of them. With thousands of rows waiting behind a failed one and several relays, a claim on MySQL can be slower than before.
+The table does not change, and old and new relays can share it. The fixes only cover upgraded relays, so upgrade all of them. On MySQL, claims can be slower than before when thousands of rows wait behind a failed one and several relays run, because every relay now reads past those rows on its own.
