@@ -347,7 +347,7 @@ store.enqueue(tx, message: OutboxMessageInput & { traceId?: string }): Promise<s
 store.purgeDone(opts: { olderThanMs: number; batchSize?: number; maxRows?: number }): Promise<number>;
 ```
 
-`tx` is your open transaction handle. `batchSize` defaults to 1000 rows per delete.
+`tx` is your open transaction handle. `batchSize` defaults to 1000 rows per delete; on MySQL and MariaDB the default and the maximum are 999.
 
 ### `Publisher`
 

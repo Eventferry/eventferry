@@ -89,6 +89,22 @@ await relay.start();
 process.on("SIGTERM", () => relay.stop());
 ```
 
+### How the claim works
+
+`claimBatch` first reads which rows are due and the head of their aggregate,
+without locking anything. A short transaction then locks those rows by primary
+key with `FOR UPDATE SKIP LOCKED`, checks that they are still due, and marks
+them as `processing`. If other relays took all of them, it reads the next ones.
+
+The two steps are separate on purpose. A single locking `SELECT` that scans for
+due rows can see a row that was committed during its scan and miss an earlier
+row of the same aggregate. Its scan also takes locks that deadlock with your
+`enqueue` transactions and with other relays. Locks by primary key do neither.
+
+The price shows on MySQL when thousands of rows wait behind a failed one and
+several relays run. Every relay then reads past all of those rows on its own, so
+claims take longer. Fewer relays help, and so does clearing the failed row.
+
 ## Binlog streaming (CDC) mode
 
 For high-throughput workloads, use the `MysqlBinlogRelay` to tail the **MySQL
@@ -186,7 +202,7 @@ attempt and the relay stops; see
 
 ## Running on an older engine
 
-`MysqlStore` requires `SELECT ... FOR UPDATE SKIP LOCKED` — MySQL 8.0.1+ or MariaDB 10.6+. On older engines (MySQL 5.7, MariaDB <10.6), the built-in `claimBatch` would serialize concurrent relays on the same rows, which defeats the purpose of running more than one. For shops stuck on a legacy engine, the supported workaround is the **claim-token pattern** below — proven, but not bundled because it requires a small schema addition and a different claim path.
+`MysqlStore` requires `SELECT ... FOR UPDATE SKIP LOCKED` — MySQL 8.0.1+ or MariaDB 10.6+. On older engines (MySQL 5.7, MariaDB <10.6), the built-in `claimBatch` would serialize concurrent relays on the same rows, which defeats the purpose of running more than one. For shops stuck on a legacy engine, the supported workaround is the **claim-token pattern** below. It is not bundled because it requires a small schema addition and a different claim path.
 
 ### Schema addition
 
@@ -258,7 +274,8 @@ async function claimBatchLegacy(pool, table, batchSize, claimTimeoutMs = 60_000)
 ### Caveats
 
 - **Throughput** — UPDATE-based claim serializes briefly under concurrent claimers. Fine for low-to-mid hundreds of events/sec. For heavy traffic, upgrade the engine.
-- **Correctness** — Race-free. The UPDATE's row-locking acquires exclusive locks on the targeted rows; concurrent claim losers re-evaluate the subquery on their next attempt and pick up different rows.
+- **Isolation level** — Run the claim under `REPEATABLE READ` (the default). There the subquery takes locks, so two relays cannot claim the same row. Under `READ COMMITTED` it takes none, and relays do claim the same rows twice (measured on MySQL 8.0 and MariaDB 10.11).
+- **Deadlocks** — Those locks also cover the gaps new rows go into, so the claim deadlocks with your own transactions that call `enqueue`. Under a heavy insert load more than half of them failed with `ER_LOCK_DEADLOCK` (same two engines). Retry the whole transaction on that error, and the claim and `markDone` too.
 - **Maintenance** — Not covered by the package's test suite. If you ship this in production, integration-test it against your engine version.
 
 This pattern is referenced from the [roadmap](https://github.com/Eventferry/eventferry/blob/main/ROADMAP.md#mysql--mariadb--eventferrymysql--shipped) under "documented fallback for older engines."
@@ -279,6 +296,9 @@ your own cron):
 ```ts
 await store.purgeDone({ olderThanMs: 7 * 24 * 60 * 60 * 1000 }); // 7 days
 ```
+
+It deletes at most 999 rows per statement, also when `batchSize` is higher:
+MariaDB can scan and lock the whole table for a longer id list.
 
 📖 **Full documentation:** [github.com/Eventferry/eventferry](https://github.com/Eventferry/eventferry#readme)
 
