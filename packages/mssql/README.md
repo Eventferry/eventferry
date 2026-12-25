@@ -169,31 +169,48 @@ the table later requires a column-type change with downtime.
 
 ## Concurrency model
 
-The claim CTE uses table hint `WITH (READCOMMITTEDLOCK, READPAST, UPDLOCK, ROWLOCK)`
-on the outer scan, and `WITH (READCOMMITTEDLOCK)` on the inner `NOT EXISTS`
-head-of-aggregate probe.
+`claimBatch` sends one request with two steps:
 
-| Hint                  | Reason                                                                                                                                                                                                                            |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+1. **Search.** Collect the ids of due rows that are the head of their aggregate,
+   without waiting for any lock. The outer read uses
+   `WITH (READCOMMITTEDLOCK, READPAST)`, the `NOT EXISTS` head-of-aggregate probe
+   uses `READUNCOMMITTED`.
+2. **Claim.** `UPDATE` only those rows, using
+   `WITH (READCOMMITTEDLOCK, READPAST, UPDLOCK, ROWLOCK, FORCESEEK)`. The same
+   statement checks again that each row is due and the head of its aggregate,
+   this time with a `READCOMMITTEDLOCK` probe.
+
+If other relays take a full batch of candidates first, the claim looks for the
+next ones, up to 10 rounds.
+
+| Hint                  | Reason |
+| --------------------- | ------ |
 | `READCOMMITTEDLOCK`   | On a **RCSI** database (`READ_COMMITTED_SNAPSHOT ON` — the Azure SQL DB default, and widely enabled on on-prem), the default `READ COMMITTED` becomes snapshot-based. `READPAST` and `UPDLOCK` are *silently no-ops under RCSI* unless `READCOMMITTEDLOCK` re-asserts locking semantics for this statement. Without it, concurrent relays double-claim. |
-| `READPAST`            | Skip rows another claimer currently holds an X/U lock on. Required so concurrent relays don't serialize.                                                                                                                          |
-| `UPDLOCK`             | Take a U-lock at scan time, converted to X-lock at update time. Prevents the lost-update race between the CTE's `SELECT` phase and the `UPDATE` phase.                                                                              |
-| `ROWLOCK`             | Disable lock escalation. **Mandatory** with `READPAST` — without it, SQL Server escalates to page locks under contention, `READPAST` silently degrades, and concurrent relays serialize.                                          |
+| `READPAST`            | Skip rows another claimer currently holds an X/U lock on. Required so concurrent relays don't serialize. |
+| `UPDLOCK`             | Take a U-lock when the `UPDATE` reads a row, converted to an X-lock when it writes it. No other claimer can take the row in between. |
+| `ROWLOCK`             | Lock rows, not pages. **Mandatory** with `READPAST` — with page locks, `READPAST` silently degrades and concurrent relays serialize. |
+| `FORCESEEK`           | Touch only the candidate rows. A scan would lock rows the claim does not take. |
 
-The inner `NOT EXISTS` reference deliberately **does not** carry `READPAST`.
-If it did, sibling claimers would skip each other's locked earlier rows,
-`NOT EXISTS` would return `TRUE` incorrectly, and a later row of the same
-aggregate would get claimed while an earlier row was still in flight —
-breaking the head-of-aggregate invariant the design promises. Plain
-`READCOMMITTEDLOCK` makes the inner probe briefly block on a competitor's
-`UPDLOCK` and see the committed status afterwards. This is the right
-behaviour.
+**Why the two probes differ.** The first one must not wait: an open business
+transaction holds a lock on the row it enqueued, and a waiting probe would let
+that one transaction stop every relay. Reading without locks still sees the
+uncommitted row, so only the rows behind it in the **same** aggregate wait.
+
+Reading without locks is not enough on its own, though. While SQL Server updates
+a row, such a read can miss it for a moment, and a later row of the aggregate
+would be claimed too early. So the second probe waits for the writer. Neither
+probe carries `READPAST`: it would skip the locked earlier row and break the
+ordering.
+
+Both probes require the index `IX_<table>_agg_id_id` from `createMigrationSql`.
+If it is missing, `claimBatch` fails with SQL Server error 308. Run the migration
+again to create it.
 
 ### Do NOT use clustered columnstore on the outbox table
 
 `ROWLOCK` is **not compatible** with clustered columnstore indexes — CCI is
 delta-store + row-group based and ignores row-granularity hints. If you put
-a clustered columnstore on the outbox table, the claim CTE's locking degrades
+a clustered columnstore on the outbox table, the claim's locking degrades
 to row-group level, `READPAST` no longer skips correctly, and concurrent
 relays serialize or double-claim. The default `PRIMARY KEY CLUSTERED (id)`
 B-tree the migration emits is exactly what this design requires; do not

@@ -169,35 +169,37 @@ function assertColumnLimits(
  *     iteration of {@link purgeDone}) so it benefits from
  *     `sp_executesql` plan caching.
  *
- * Lock and isolation contract (claim path):
- *   - The claim CTE acquires `READCOMMITTEDLOCK, READPAST, UPDLOCK,
- *     ROWLOCK` on the outer table reference. The combination is mandatory:
- *       * `READCOMMITTEDLOCK` forces locking semantics inside the CTE
- *         even on RCSI databases (where `READPAST` is otherwise silently
- *         ignored under default RC).
- *       * `READPAST` skips rows another claimer holds, giving concurrent
- *         relays SKIP-LOCKED semantics.
- *       * `ROWLOCK` is mandatory with `READPAST` — without it, SQL
- *         Server can escalate to page locks, `READPAST` degrades, and
- *         concurrent claimers serialize instead of skipping each other.
- *       * `UPDLOCK` upgrades the held lock so the subsequent `UPDATE`
- *         does not need to re-acquire.
- *   - The inner `NOT EXISTS` head-of-aggregate probe carries ONLY
- *     `READCOMMITTEDLOCK` — adding `READPAST` to the inner reference
- *     would cause concurrent relays to SKIP each other's locked earlier
- *     rows, making the `NOT EXISTS` clause return TRUE incorrectly and
- *     breaking head-of-aggregate ordering. We deliberately BLOCK
- *     briefly on a competitor's `UPDLOCK` here.
- *   - The `UPDATE` targets the CTE itself, so the hinted CTE scan is the
- *     ONLY reference to the table: the rows it U-locks are the rows the
- *     UPDATE converts to X, with no gap a concurrent claimer could use.
- *     A second (joined) reference would need `UPDLOCK` without `READPAST`
- *     and would wait on sibling claimers' rows — a deadlock (1205) under
- *     concurrent relays.
+ * Lock and isolation contract (claim path). The claim is one request with two
+ * steps. When other relays take a full batch of candidates first, it looks for
+ * the next ones, up to 10 rounds:
+ *   1. SEARCH: collect the ids of due heads into a table variable without
+ *      waiting for anybody.
+ *       * The outer read has `READCOMMITTEDLOCK, READPAST`: it skips rows
+ *         another session has locked. `READCOMMITTEDLOCK` forces locking
+ *         reads on RCSI databases too, where `READPAST` is otherwise ignored.
+ *       * The `NOT EXISTS` head-of-aggregate probe is `READUNCOMMITTED`. It
+ *         sees an earlier row that is not committed yet and holds back the
+ *         rows behind it, but does not wait for its lock. A locked probe here
+ *         would let ONE open business transaction stop every relay.
+ *   2. CLAIM: `UPDATE` only those ids, and ask both questions again.
+ *       * `READCOMMITTEDLOCK, READPAST, UPDLOCK, ROWLOCK` lets concurrent
+ *         relays skip each other's rows. `ROWLOCK` is mandatory with
+ *         `READPAST`: with page locks, claimers serialize instead.
+ *         `FORCESEEK` keeps the statement on the candidate rows; a scan would
+ *         lock rows it does not claim.
+ *       * The probe is `READCOMMITTEDLOCK` this time. While SQL Server updates
+ *         a row it can remove and re-add the row's index entry, and a read
+ *         without locks misses the row in between. Step 1 alone would then
+ *         claim two rows of one aggregate together. This probe waits for the
+ *         writer instead. It has NO `READPAST`, which would skip the locked
+ *         earlier row and break the ordering the same way.
+ *   - Both probes force `IX_<table>_agg_id_id` from the migration DDL, so
+ *     neither can turn into a scan. Without that index the claim fails with
+ *     error 308.
  *   - `OPTION (MAXDOP 1)` — intra-query parallelism with
  *     `READPAST+UPDLOCK+ROWLOCK` has documented deadlock patterns; the
- *     claim scan is tiny (TOP @batchSize) so single-threaded execution
- *     is both correct and faster in practice.
+ *     claim is tiny (TOP @batchSize) so single-threaded execution is both
+ *     correct and faster in practice.
  *
  * Transaction cleanup (claim path):
  *   - The claim SQL is wrapped in `SET XACT_ABORT ON; BEGIN TRY; BEGIN
@@ -227,6 +229,8 @@ export class MssqlStore implements OutboxStore {
   private readonly schemaBracketed: string;
   /** Bracketed identifier `[outbox]` etc. — composed once in the constructor. */
   private readonly tableBracketed: string;
+  /** Bracketed `[IX_<table>_agg_id_id]`, the index both claim probes must use. */
+  private readonly aggregateIndexBracketed: string;
   private readonly claimTimeoutMs: number;
   private readonly claimFailedOnly: boolean;
   private readonly tracing: Tracing | null;
@@ -248,6 +252,7 @@ export class MssqlStore implements OutboxStore {
     const table = assertIdent(opts.table ?? "outbox", "table");
     this.schemaBracketed = `[${schema}]`;
     this.tableBracketed = `[${table}]`;
+    this.aggregateIndexBracketed = `[IX_${table}_agg_id_id]`;
 
     const requested = opts.claimTimeoutMs ?? DEFAULT_CLAIM_TIMEOUT_MS;
     if (!Number.isFinite(requested) || requested <= 0) {
@@ -414,7 +419,7 @@ SELECT message_id FROM @inserted;
    *
    * The store owns its own short-lived `BEGIN TRAN`/`COMMIT` via
    * `Request.batch()` (NOT a `sql.Transaction`) — the multi-statement
-   * batch contains `DECLARE @claimed TABLE`, `SET XACT_ABORT ON`,
+   * batch contains `DECLARE @due / @claimed TABLE`, `SET XACT_ABORT ON`,
    * `BEGIN TRY` / `BEGIN CATCH`, so it cannot share state with
    * `sp_executesql`.
    *
@@ -449,6 +454,20 @@ SELECT message_id FROM @inserted;
     const pendingPredicate = this.claimFailedOnly
       ? ""
       : "(o.status = 0 AND (o.next_retry_at IS NULL OR o.next_retry_at <= SYSUTCDATETIME())) OR";
+    const isDue = `(
+             ${pendingPredicate}
+             (o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= SYSUTCDATETIME()))
+             OR (o.status = 1 AND o.claimed_at IS NOT NULL
+                   AND o.claimed_at < DATEADD(MILLISECOND, -@claimTimeoutMs, SYSUTCDATETIME()))
+           )`;
+    const isHead = (lock: "READUNCOMMITTED" | "READCOMMITTEDLOCK") => `NOT EXISTS (
+             SELECT 1
+             FROM   ${this.qualifiedTable} AS e
+                    WITH (${lock}, INDEX(${this.aggregateIndexBracketed}), FORCESEEK)
+             WHERE  e.aggregate_id = o.aggregate_id
+               AND  e.id < o.id
+               AND  e.status IN (0, 1, 3)
+           )`;
 
     const sql = `
 SET XACT_ABORT ON;
@@ -456,6 +475,8 @@ IF @@TRANCOUNT > 0 ROLLBACK;
 BEGIN TRY
   BEGIN TRAN;
 
+  DECLARE @round INT = 0, @found INT = @batchSize;
+  DECLARE @due TABLE (id BIGINT NOT NULL PRIMARY KEY, round INT NOT NULL);
   DECLARE @claimed TABLE (
     id              BIGINT        NOT NULL PRIMARY KEY,
     message_id      NVARCHAR(64)  NOT NULL,
@@ -473,41 +494,45 @@ BEGIN TRY
     processed_at    DATETIME2(3)      NULL
   );
 
-  -- UPDATE the CTE itself: its READPAST scan must be the ONLY access path
-  -- to the table. A second (join) reference with UPDLOCK but no READPAST
-  -- waits on rows sibling claimers hold, and two claimers deadlock (1205).
-  ;WITH claimable AS (
-      SELECT TOP (@batchSize) o.*
-      FROM   ${this.qualifiedTable} AS o WITH (READCOMMITTEDLOCK, READPAST, UPDLOCK, ROWLOCK)
-      WHERE  (
-                ${pendingPredicate}
-                (o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= SYSUTCDATETIME()))
-                OR (o.status = 1 AND o.claimed_at IS NOT NULL
-                      AND o.claimed_at < DATEADD(MILLISECOND, -@claimTimeoutMs, SYSUTCDATETIME()))
-             )
-        -- Inner reference INTENTIONALLY has NO READPAST: must briefly
-        -- BLOCK on a sibling's UPDLOCK so the head-of-aggregate guard
-        -- sees the in-flight row and refuses to overtake it.
-        AND NOT EXISTS (
-                SELECT 1
-                FROM   ${this.qualifiedTable} AS e WITH (READCOMMITTEDLOCK)
-                WHERE  e.aggregate_id = o.aggregate_id
-                  AND  e.id < o.id
-                  AND  e.status IN (0, 1, 3)
-            )
-      ORDER BY o.id
-  )
-  UPDATE claimable
-  SET    status     = 1,
-         claimed_at = SYSUTCDATETIME(),
-         attempts   = CASE WHEN status = 1 THEN attempts + 1 ELSE attempts END
-  OUTPUT inserted.id,             inserted.message_id,    inserted.aggregate_type,
-         inserted.aggregate_id,   inserted.topic,         inserted.[key],
-         inserted.payload,        inserted.headers,       inserted.trace_id,
-         inserted.status,         inserted.attempts,      inserted.next_retry_at,
-         inserted.created_at,     inserted.processed_at
-  INTO   @claimed
-  OPTION (MAXDOP 1);
+  -- Another round only when other relays took every candidate and the search
+  -- stopped at @batchSize. A shorter search has already seen every due head.
+  WHILE @round < 10 AND @found = @batchSize AND NOT EXISTS (SELECT 1 FROM @claimed)
+  BEGIN
+    SET @round += 1;
+
+    -- Step 1: find due heads. Waits for nobody, so an open business
+    -- transaction holds back only its own aggregate.
+    INSERT INTO @due (id, round)
+    SELECT TOP (@batchSize) o.id, @round
+    FROM   ${this.qualifiedTable} AS o WITH (READCOMMITTEDLOCK, READPAST)
+    WHERE  ${isDue}
+      AND  ${isHead("READUNCOMMITTED")}
+      AND  NOT EXISTS (SELECT 1 FROM @due AS d WHERE d.id = o.id)
+    ORDER BY o.id
+    OPTION (MAXDOP 1);
+
+    SET @found = @@ROWCOUNT;
+
+    -- Step 2: claim them. Step 1 can miss an earlier row that is being
+    -- updated, so ask again with a locked probe. Only this round's ids:
+    -- older ones could push the claim past @batchSize.
+    UPDATE o
+    SET    status     = 1,
+           claimed_at = SYSUTCDATETIME(),
+           attempts   = CASE WHEN o.status = 1 THEN o.attempts + 1 ELSE o.attempts END
+    OUTPUT inserted.id,             inserted.message_id,    inserted.aggregate_type,
+           inserted.aggregate_id,   inserted.topic,         inserted.[key],
+           inserted.payload,        inserted.headers,       inserted.trace_id,
+           inserted.status,         inserted.attempts,      inserted.next_retry_at,
+           inserted.created_at,     inserted.processed_at
+    INTO   @claimed
+    FROM   ${this.qualifiedTable} AS o
+           WITH (READCOMMITTEDLOCK, READPAST, UPDLOCK, ROWLOCK, FORCESEEK)
+    JOIN   @due AS d ON d.id = o.id AND d.round = @round
+    WHERE  ${isDue}
+      AND  ${isHead("READCOMMITTEDLOCK")}
+    OPTION (MAXDOP 1);
+  END;
 
   SELECT id, message_id, aggregate_type, aggregate_id, topic, [key],
          payload, headers, trace_id, status, attempts, next_retry_at,
