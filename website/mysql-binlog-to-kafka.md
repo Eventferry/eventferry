@@ -145,22 +145,41 @@ The `conn` you pass to `enqueue` is **your own transactional connection**. The o
 MySQL has no `RETURNING`, so `claimBatch` works in steps. It reads the due heads of the aggregates without locks, then a short transaction locks those rows by primary key with `FOR UPDATE SKIP LOCKED` (held until commit), checks that they are still due, flips them to `processing` and stamps `claimed_at`.
 
 ```sql
--- 1. The due heads, twice the batch size. Takes no locks.
-SELECT o.id
-FROM `outbox` o
-WHERE (
-      o.status = 0                                         -- omitted when claimFailedOnly
-   OR (o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW(3)))
-   OR (o.status = 1 AND o.claimed_at IS NOT NULL            -- reaper: claim timed out
-         AND o.claimed_at <= DATE_SUB(NOW(3), INTERVAL ? MICROSECOND))
+-- 1. The due heads, up to twice the batch size. Takes no locks.
+WITH pending AS (                                          -- the oldest pending rows
+  SELECT id, aggregate_id FROM `outbox` WHERE status = 0 ORDER BY id LIMIT ?
 )
-AND NOT EXISTS (                                           -- strict per-aggregate order
+SELECT MIN(unfinished.id) AS id                            -- pending heads
+FROM (
+  SELECT id, aggregate_id, id AS pending_id FROM pending
+  UNION ALL
+  SELECT blocker.id, blocker.aggregate_id, NULL            -- failed or in flight, and earlier
+  FROM (SELECT aggregate_id, MIN(id) AS first_id FROM pending GROUP BY aggregate_id) waiting
+  JOIN `outbox` blocker
+    ON blocker.aggregate_id = waiting.aggregate_id
+   AND blocker.id < waiting.first_id
+   AND blocker.status IN (1, 3)
+) unfinished
+GROUP BY unfinished.aggregate_id
+HAVING MIN(unfinished.id) = MIN(unfinished.pending_id)
+UNION ALL
+(
+  SELECT o.id FROM `outbox` o                              -- failed heads whose retry is due
+  WHERE o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW(3))
+    AND NOT EXISTS (
       SELECT 1 FROM `outbox` earlier
       WHERE earlier.aggregate_id = o.aggregate_id
         AND earlier.id < o.id
         AND earlier.status IN (0, 1, 3)
+    )
+  ORDER BY o.id LIMIT ?
 )
-ORDER BY o.id
+UNION ALL
+( ... )                                                    -- the same for the reaper: status = 1 and
+                                                           -- claimed_at <= DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)
+UNION ALL
+(SELECT NULL FROM `outbox` WHERE status = 0 ORDER BY id LIMIT 1 OFFSET ?)  -- more pending rows follow
+ORDER BY id
 LIMIT ?;
 
 START TRANSACTION;
@@ -169,7 +188,7 @@ START TRANSACTION;
 SELECT o.id, o.message_id, ...
 FROM `outbox` o FORCE INDEX (PRIMARY)
 WHERE o.id IN (?)
-AND ( ... )                                                -- the same due check as above
+AND ( ... )                                                -- pending, or due as above
 ORDER BY o.id
 LIMIT ?
 FOR UPDATE SKIP LOCKED;
@@ -181,7 +200,9 @@ COMMIT;
 ```
 
 - **The reaper cutoff is computed by the database** (`NOW(3)` and `DATE_SUB`), never by the application. This avoids a real failure mode where a JS `Date` passes through `mysql2`'s local-time serialisation and drifts from the server's clock, which would stall the reaper or trigger it too eagerly.
-- The `NOT EXISTS` clause gives strict per-aggregate ordering: a row is claimable only when no earlier row of the same aggregate is still `pending`, `processing` or `failed`. `done` and `dead` rows do not block.
+- Only heads are read, which gives strict per-aggregate ordering: a row is claimable only when no earlier row of the same aggregate is still `pending`, `processing` or `failed`. `done` and `dead` rows do not block.
+- The claim looks at the oldest pending rows first, twice the batch size. If a few aggregates own most of them and the batch does not fill, it looks at four times as many, and so on. That keeps a claim cheap while thousands of rows wait behind a failed one, and no aggregate can hold back the others.
+- With `claimFailedOnly`, only the two retry parts are sent.
 - The heads are read without locks on purpose. A locking `SELECT` reads the latest version of the rows it locks, but its subquery reads a snapshot, so it could take a row without seeing an earlier one of the same aggregate. Its scan also takes locks that deadlock with your `enqueue` inserts and with other relays. A plain read has one snapshot, and locks by primary key touch only the claimed rows.
 - `SKIP LOCKED` means parallel relays never block each other and never double-claim. If other relays took every head it read, the claim reads the next ones.
 
