@@ -101,9 +101,12 @@ due rows can see a row that was committed during its scan and miss an earlier
 row of the same aggregate. Its scan also takes locks that deadlock with your
 `enqueue` transactions and with other relays. Locks by primary key do neither.
 
-The price shows on MySQL when thousands of rows wait behind a failed one and
-several relays run. Every relay then reads past all of those rows on its own, so
-claims take longer. Fewer relays help, and so does clearing the failed row.
+The first step looks at the oldest pending rows, twice the batch size, and at
+the failed and in-flight rows before them in the same aggregates. If a few
+aggregates own most of those rows, it looks at four times as many, and so on
+until the batch is full. A claim therefore gets slower when tens of thousands of
+rows wait behind failed ones. It also reads the published rows of the aggregates
+it looks at, so [purge them](#retention) if your aggregates live long.
 
 ## Binlog streaming (CDC) mode
 

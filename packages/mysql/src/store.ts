@@ -90,6 +90,8 @@ const MAX_CLAIM_ROUNDS = 10;
  * more into a join, and that may scan the table and lock every row.
  */
 const MAX_IDS = 999;
+/** How many times more pending rows a claim looks at when the first ones hold too few heads. */
+const WINDOW_GROWTH = 4;
 const PROCESSING = OUTBOX_STATUS_CODE.processing;
 const DONE = OUTBOX_STATUS_CODE.done;
 
@@ -161,6 +163,7 @@ export class MysqlStore implements OutboxStore {
    *
    *   1. SELECT the due heads of the aggregates, without locks. One statement
    *      reads one snapshot, so it never returns two rows of one aggregate.
+   *      See {@link readDueHeads}.
    *   2. SELECT those rows by primary key FOR UPDATE SKIP LOCKED, checking again
    *      that they are due: another relay may have been faster. A head stays one
    *      until it is done or dead, as long as the rows of an aggregate commit in
@@ -198,59 +201,100 @@ export class MysqlStore implements OutboxStore {
    * addition + a custom claim path). Throughput trades for engine support.
    */
   async claimBatch(batchSize: number): Promise<OutboxRecord[]> {
-    const passed: Array<OutboxRow["id"]> = [];
+    const passed = new Set<OutboxRow["id"]>();
     for (let round = 0; round < MAX_CLAIM_ROUNDS; round += 1) {
-      const heads = await this.readDueHeads(Math.min(batchSize * 2, MAX_IDS), passed);
+      const heads = await this.readDueHeads(batchSize, passed);
       if (heads.length === 0) return [];
       const claimed = await this.claimRows(heads, batchSize);
       if (claimed.length > 0) return claimed;
-      passed.push(...heads);
+      for (const id of heads) passed.add(id);
     }
     return [];
   }
 
-  /**
-   * SQL condition for a row `o` that may be claimed now. Binds one value: the
-   * claim timeout in microseconds.
-   *
-   * The reaper window cutoff is computed SERVER-SIDE
-   * (`DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)`). Sending a JS Date as a
-   * bound value goes through mysql2's local-time serialiser, while NOW(3)
-   * returns the connection's clock; the two can drift by the host's TZ
-   * offset and the reaper fires (or fails to fire) at the wrong instant.
-   * Server-side INTERVAL sidesteps that entirely.
-   */
+  /** SQL condition for a row `o` that may be claimed now. Binds the claim timeout in microseconds. */
   private isDue(): string {
-    const pendingClause = this.claimFailedOnly ? "" : "o.status = 0 OR ";
-    return `(
-              ${pendingClause}(o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW(3)))
-           OR (o.status = 1 AND o.claimed_at IS NOT NULL
-                 AND o.claimed_at <= DATE_SUB(NOW(3), INTERVAL ? MICROSECOND))
-        )`;
+    const due = [...(this.claimFailedOnly ? [] : ["o.status = 0"]), ...RETRY_IS_DUE];
+    return `(${due.map((condition) => `(${condition})`).join(" OR ")})`;
   }
 
-  /** Ids of due rows with no earlier unfinished row of their aggregate, minus `passed`. */
+  /**
+   * Ids of due rows with no earlier unfinished row of their aggregate, minus
+   * `passed`: up to twice the batch, and at least a batch if there are that many.
+   *
+   * The obvious query checks every due row with NOT EXISTS. That is one index
+   * lookup per row that waits behind a failed one, and MySQL reads the whole
+   * table for each due row when its statistics are stale or when aggregates
+   * have a long published history. So only due retries, normally one per
+   * aggregate at most, are checked that way, one status at a time: with both
+   * in one condition, MariaDB may scan the table by id to find them.
+   *
+   * Pending rows are read as a window, the first ones by id, together with the
+   * failed and in-flight rows before them in the same aggregates. The first row
+   * of each group is the head, and it is due if it is a pending one. A NULL id
+   * in the result says that more pending rows follow. If the window held too few
+   * heads, because a few aggregates own most of its rows, a larger one is read.
+   */
   private async readDueHeads(
-    limit: number,
-    passed: Array<OutboxRow["id"]>,
+    batchSize: number,
+    passed: ReadonlySet<OutboxRow["id"]>,
   ): Promise<Array<OutboxRow["id"]>> {
-    const [rows] = await this.pool.query(
-      `SELECT o.id
-         FROM \`${this.table}\` o
-        WHERE ${this.isDue()}
-          AND NOT EXISTS (
-              SELECT 1
-              FROM \`${this.table}\` earlier
-              WHERE earlier.aggregate_id = o.aggregate_id
-                AND earlier.id < o.id
-                AND earlier.status IN (0, 1, 3)
-          )
-          ${passed.length > 0 ? "AND o.id NOT IN (?)" : ""}
-        ORDER BY o.id
-        LIMIT ?`,
-      [this.claimTimeoutMs * 1000, ...(passed.length > 0 ? [passed] : []), limit],
-    );
-    return (rows as Array<Pick<OutboxRow, "id">>).map((r) => r.id);
+    const limit = Math.min(batchSize * 2, MAX_IDS);
+    const wanted = limit + passed.size;
+    const retryHeads = RETRY_IS_DUE.map(
+      (due) => `(
+        SELECT o.id
+          FROM \`${this.table}\` o
+         WHERE ${due}
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM \`${this.table}\` earlier
+                WHERE earlier.aggregate_id = o.aggregate_id
+                  AND earlier.id < o.id
+                  AND earlier.status IN (0, 1, 3)
+           )
+         ORDER BY o.id
+         LIMIT ?
+      )`,
+    ).join(" UNION ALL ");
+    const retryValues = [wanted, this.claimTimeoutMs * 1000, wanted];
+
+    for (let window = wanted; ; window *= WINDOW_GROWTH) {
+      const [rows] = this.claimFailedOnly
+        ? await this.pool.query(`${retryHeads} ORDER BY id LIMIT ?`, [...retryValues, wanted])
+        : await this.pool.query(
+            `WITH pending AS (
+               SELECT id, aggregate_id FROM \`${this.table}\` WHERE status = 0 ORDER BY id LIMIT ?
+             )
+             SELECT MIN(unfinished.id) AS id
+               FROM (
+                 SELECT id, aggregate_id, id AS pending_id FROM pending
+                 UNION ALL
+                 SELECT blocker.id, blocker.aggregate_id, NULL
+                   FROM (
+                     SELECT aggregate_id, MIN(id) AS first_id FROM pending GROUP BY aggregate_id
+                   ) waiting
+                   JOIN \`${this.table}\` blocker
+                     ON blocker.aggregate_id = waiting.aggregate_id
+                    AND blocker.id < waiting.first_id
+                    AND blocker.status IN (1, 3)
+               ) unfinished
+              GROUP BY unfinished.aggregate_id
+             HAVING MIN(unfinished.id) = MIN(unfinished.pending_id)
+             UNION ALL
+             ${retryHeads}
+             UNION ALL
+             (SELECT NULL FROM \`${this.table}\` WHERE status = 0 ORDER BY id LIMIT 1 OFFSET ?)
+             ORDER BY id
+             LIMIT ?`,
+            [window, ...retryValues, window, wanted + 1],
+          );
+      const ids = (rows as Array<{ id: OutboxRow["id"] | null }>).map((r) => r.id);
+      const heads = ids
+        .filter((id): id is OutboxRow["id"] => id !== null && !passed.has(id))
+        .slice(0, limit);
+      if (heads.length >= Math.min(batchSize, limit) || !ids.includes(null)) return heads;
+    }
   }
 
   /** Lock and flip up to `limit` of `ids` that no other relay holds and that are still due. */
@@ -385,6 +429,22 @@ export class MysqlStore implements OutboxStore {
     return total;
   }
 }
+
+/**
+ * Conditions for a row `o` whose retry is due, and for one whose relay is
+ * presumed dead. The second binds the claim timeout in microseconds.
+ *
+ * The reaper window cutoff is computed SERVER-SIDE
+ * (`DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)`). Sending a JS Date as a
+ * bound value goes through mysql2's local-time serialiser, while NOW(3)
+ * returns the connection's clock; the two can drift by the host's TZ
+ * offset and the reaper fires (or fails to fire) at the wrong instant.
+ * Server-side INTERVAL sidesteps that entirely.
+ */
+const RETRY_IS_DUE = [
+  "o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW(3))",
+  "o.status = 1 AND o.claimed_at IS NOT NULL AND o.claimed_at <= DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)",
+];
 
 // A late markFailed/requeue (from a relay that stalled past the claim timeout)
 // must not resurrect a row another relay already finished.
