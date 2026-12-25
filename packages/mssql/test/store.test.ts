@@ -566,7 +566,7 @@ describe("MssqlStore.claimBatch", () => {
     expect(timeoutInput?.value).toBe(60_000);
     expect(timeoutInput?.type).toEqual({ kind: "Int" });
 
-    // Lock hint composition on the claim CTE.
+    // Lock hint composition on the claim.
     expect(sqlText).toContain("READCOMMITTEDLOCK");
     expect(sqlText).toContain("READPAST");
     expect(sqlText).toContain("UPDLOCK");

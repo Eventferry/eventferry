@@ -195,47 +195,61 @@ The `tx` you pass to `enqueue` is **your own `mssql.Transaction`**, and it must 
 
 ## The claim query
 
-Simplified from the store's source (the `@claimed` table variable and column list are trimmed):
+The claim is one request with two steps. Simplified from the store's source (`<due>` stands for the due condition below, and the `@claimed` column list is trimmed):
 
 ```sql
-;WITH claimable AS (
-  SELECT TOP (@batchSize) o.id
-  FROM   [schema].[outbox] AS o WITH (READCOMMITTEDLOCK, READPAST, UPDLOCK, ROWLOCK)
-  WHERE  (
-            (o.status = 0 AND (o.next_retry_at IS NULL OR o.next_retry_at <= SYSUTCDATETIME()))
-         OR (o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= SYSUTCDATETIME()))
-         OR (o.status = 1 AND o.claimed_at IS NOT NULL
-               AND o.claimed_at < DATEADD(MILLISECOND, -@claimTimeoutMs, SYSUTCDATETIME()))
-         )
-    AND NOT EXISTS (
-      SELECT 1
-      FROM   [schema].[outbox] AS e WITH (READCOMMITTEDLOCK)
-      WHERE  e.aggregate_id = o.aggregate_id
-        AND  e.id < o.id
-        AND  e.status IN (0, 1, 3)
-    )
-  ORDER BY o.id
-)
-UPDATE outer_o
+-- Step 1: find due heads without waiting for any lock.
+INSERT INTO @due (id, round)
+SELECT TOP (@batchSize) o.id, @round
+FROM   [schema].[outbox] AS o WITH (READCOMMITTEDLOCK, READPAST)
+WHERE  <due>
+  AND  NOT EXISTS (
+         SELECT 1
+         FROM   [schema].[outbox] AS e
+                WITH (READUNCOMMITTED, INDEX([IX_outbox_agg_id_id]), FORCESEEK)
+         WHERE  e.aggregate_id = o.aggregate_id
+           AND  e.id < o.id
+           AND  e.status IN (0, 1, 3)
+       )
+ORDER BY o.id
+OPTION (MAXDOP 1);
+
+-- Step 2: claim only those rows, and check both conditions again.
+UPDATE o
 SET    status     = 1,
        claimed_at = SYSUTCDATETIME(),
-       attempts   = CASE WHEN outer_o.status = 1 THEN outer_o.attempts + 1 ELSE outer_o.attempts END
+       attempts   = CASE WHEN o.status = 1 THEN o.attempts + 1 ELSE o.attempts END
 OUTPUT inserted.id, inserted.message_id, … INTO @claimed
-FROM   [schema].[outbox] AS outer_o WITH (READCOMMITTEDLOCK, ROWLOCK, UPDLOCK)
-JOIN   claimable c ON outer_o.id = c.id
+FROM   [schema].[outbox] AS o WITH (READCOMMITTEDLOCK, READPAST, UPDLOCK, ROWLOCK, FORCESEEK)
+JOIN   @due AS d ON d.id = o.id AND d.round = @round
+WHERE  <due>
+  AND  NOT EXISTS ( /* the same probe, WITH (READCOMMITTEDLOCK, INDEX(…), FORCESEEK) */ )
 OPTION (MAXDOP 1);
 ```
 
-A row is claimable when it is pending, failed with its retry time reached, or stuck in `processing` past the visibility timeout (the reaper path, which also counts as an attempt). Each hint on the outer scan is load-bearing:
+```sql
+-- <due>
+(
+     (o.status = 0 AND (o.next_retry_at IS NULL OR o.next_retry_at <= SYSUTCDATETIME()))
+  OR (o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= SYSUTCDATETIME()))
+  OR (o.status = 1 AND o.claimed_at IS NOT NULL
+        AND o.claimed_at < DATEADD(MILLISECOND, -@claimTimeoutMs, SYSUTCDATETIME()))
+)
+```
 
-| Hint                | Why it's there                                                                                                                                                                  |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+A row is claimable when it is pending, failed with its retry time reached, or stuck in `processing` past the visibility timeout (the reaper path, which also counts as an attempt). If other relays take a full batch of candidates first, the claim looks for the next ones, up to 10 rounds. Each hint is load-bearing:
+
+| Hint                | Why it's there |
+| ------------------- | -------------- |
 | `READCOMMITTEDLOCK` | On an **RCSI** database (`READ_COMMITTED_SNAPSHOT ON`, the Azure SQL DB default), `READ COMMITTED` is snapshot-based and `READPAST`/`UPDLOCK` are silently no-ops. This hint re-asserts locking semantics for the statement. |
-| `READPAST`          | Skip rows another claimer currently holds a lock on, so concurrent relays do not serialize.                                                                                     |
-| `UPDLOCK`           | Take a U-lock at scan time, converted to X at update time, closing the race between the CTE's `SELECT` and the `UPDATE`.                                                         |
-| `ROWLOCK`           | Avoid lock escalation. Needed with `READPAST`: page locks make `READPAST` degrade and concurrent relays serialize.                                                               |
+| `READPAST`          | Skip rows another claimer currently holds a lock on, so concurrent relays do not serialize. |
+| `UPDLOCK`           | Take a U-lock when the `UPDATE` reads a row, converted to X when it writes it, so no other claimer can take the row in between. |
+| `ROWLOCK`           | Lock rows, not pages. Needed with `READPAST`: page locks make `READPAST` degrade and concurrent relays serialize. |
+| `FORCESEEK`         | Touch only the candidate rows. A scan would lock rows the claim does not take. |
 
-**Why the inner `NOT EXISTS` deliberately does not carry `READPAST`.** If it did, sibling claimers would skip each other's locked earlier rows, the probe would wrongly return `TRUE`, and a later row of the same aggregate could be claimed while an earlier one is still in flight. Plain `READCOMMITTEDLOCK` makes the probe briefly block on a competitor's `UPDLOCK` and then see the committed status.
+**Why the two `NOT EXISTS` probes differ.** The first must not wait. An open business transaction holds a lock on the row it enqueued, and a waiting probe would let that one transaction stop every relay. `READUNCOMMITTED` still sees the uncommitted row, so only later rows of the same aggregate are held back. But while SQL Server updates a row, a read without locks can miss it for a moment, so the second probe uses `READCOMMITTEDLOCK` and waits for the writer. Neither carries `READPAST`: it would skip a locked earlier row, and a later row of the same aggregate could be claimed while the earlier one is still in flight.
+
+**The index is required.** Both probes name `IX_<table>_agg_id_id`, which `createMigrationSql` creates. Without it, `claimBatch` fails with SQL Server error 308. Run the migration again to create it.
 
 **Why server-side `DATEADD(MILLISECOND, …, SYSUTCDATETIME())`.** The reaper cutoff is computed by the database against its own clock. Application clock skew (NTP drift, container drift, multi-region replicas) cannot stall the reaper or trigger it too eagerly.
 

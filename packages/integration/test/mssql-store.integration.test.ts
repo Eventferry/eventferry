@@ -131,8 +131,109 @@ describe("MssqlStore against real SQL Server 2022", () => {
     expect(allIds).toHaveLength(20);
     // No id may appear twice — the READPAST + UPDLOCK + ROWLOCK hint set
     // is what guarantees this. If a row ever shows up twice here, the
-    // claim CTE has regressed and concurrent relays will double-publish.
+    // claim has regressed and concurrent relays will double-publish.
     expect(new Set(allIds).size).toBe(20);
+  });
+
+  it("an open business transaction holds back only its own aggregate", async () => {
+    const table = await freshTable();
+    const store = new MssqlStore({ pool, table });
+    const open = new mssql.Transaction(pool);
+    await open.begin();
+    let outcome: unknown;
+    try {
+      await store.enqueue(open, {
+        topic: "orders.created",
+        aggregateType: "order",
+        aggregateId: "A",
+        payload: { n: 1 },
+      });
+      await enqueue(table, "A", { n: 2 });
+      await enqueue(table, "B", { n: 3 });
+
+      const claim = store.claimBatch(10).then((rows) => rows.map((r) => r.payload));
+      claim.catch(() => undefined); // a claim that loses the race must not go unhandled
+      outcome = await Promise.race([
+        claim,
+        new Promise((resolve) => setTimeout(resolve, 2_000, "still waiting after 2 s")),
+      ]);
+    } finally {
+      await open.commit();
+    }
+    // A:2 is committed, but it must wait for the A:1 it cannot see yet.
+    expect(outcome).toEqual([{ n: 3 }]);
+    expect((await store.claimBatch(10)).map((r) => r.payload)).toEqual([{ n: 1 }]);
+  });
+
+  it("a row never passes the earlier one while that one is being updated", async () => {
+    const table = await freshTable();
+    const aggregates = Array.from({ length: 20 }, (_, i) => `agg-${i}`);
+    await Promise.all(aggregates.map((id) => enqueue(table, id, { n: 1 })));
+    await Promise.all(aggregates.map((id) => enqueue(table, id, { n: 2 })));
+    const store = new MssqlStore({ pool, table });
+    const firsts = await store.claimBatch(20);
+    expect(firsts.map((r) => r.payload)).toEqual(aggregates.map(() => ({ n: 1 })));
+
+    // While SQL Server updates a row, a read without locks can miss it. Keep
+    // the first rows moving between two states that are neither due nor
+    // finished. Short transactions of 20 passes save commits, so claims run
+    // into that moment often enough to catch a claim that trusts such a read.
+    let updating = true;
+    const updates = pool
+      .request()
+      .input("last", mssql.BigInt, firsts.at(-1)!.id)
+      .batch(
+        `DECLARE @end DATETIME2(3) = DATEADD(SECOND, 6, SYSUTCDATETIME()), @pass INT;
+         WHILE SYSUTCDATETIME() < @end
+         BEGIN
+           SET @pass = 0;
+           BEGIN TRAN;
+           WHILE @pass < 20
+           BEGIN
+             UPDATE [dbo].[${table}]
+             SET    status = 3, next_retry_at = DATEADD(HOUR, 1, SYSUTCDATETIME())
+             WHERE  id <= @last;
+             UPDATE [dbo].[${table}]
+             SET    status = 1, claimed_at = SYSUTCDATETIME()
+             WHERE  id <= @last;
+             SET @pass += 1;
+           END;
+           COMMIT;
+         END`,
+      )
+      .finally(() => {
+        updating = false;
+      });
+
+    const overtakers: string[] = [];
+    let claims = 0;
+    const claimer = async () => {
+      while (updating) {
+        overtakers.push(...(await store.claimBatch(20)).map((r) => r.aggregateId));
+        claims += 1;
+      }
+    };
+    await Promise.all([updates, claimer(), claimer(), claimer(), claimer()]);
+
+    expect(overtakers).toEqual([]);
+    expect(claims).toBeGreaterThan(20); // enough tries for the check above to mean something
+  });
+
+  it("claims the next rows when another relay holds the whole first batch", async () => {
+    const table = await freshTable();
+    for (const id of ["A", "B", "C", "D"]) await enqueue(table, id, { id });
+    const store = new MssqlStore({ pool, table });
+    const other = new mssql.Transaction(pool);
+    await other.begin();
+    try {
+      // The lock a relay holds between finding its rows and updating them.
+      await new mssql.Request(other).query(
+        `SELECT TOP (2) id FROM [dbo].[${table}] WITH (UPDLOCK, ROWLOCK) ORDER BY id`,
+      );
+      expect((await store.claimBatch(2)).map((r) => r.aggregateId)).toEqual(["C", "D"]);
+    } finally {
+      await other.rollback();
+    }
   });
 
   it("reclaims a row stuck in processing past the claim timeout (reaper)", async () => {
@@ -156,7 +257,7 @@ describe("MssqlStore against real SQL Server 2022", () => {
       );
 
     // Default 60s timeout — the row is now 2 minutes "old" so the reaper
-    // branch of the claim CTE picks it up.
+    // branch of the claim picks it up.
     const reclaimed = await store.claimBatch(10);
     expect(reclaimed.map((r) => r.id)).toEqual([claimed[0]!.id]);
   });
