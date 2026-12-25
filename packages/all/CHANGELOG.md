@@ -1,5 +1,13 @@
 # @eventferry/all
 
+## 3.4.8
+
+### Patch Changes
+
+- Updated dependencies [89f1d18]
+  - @eventferry/mssql@1.2.8
+  - @eventferry/mssql-cdc-relay@2.1.2
+
 ## 3.4.7
 
 ### Patch Changes
