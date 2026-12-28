@@ -11,7 +11,9 @@ If you are searching for "SQL Server CDC to Kafka", here is what eventferry does
 - **`MssqlServiceBrokerWaker`** (also in `@eventferry/mssql`) wakes the relay with sub-second latency using Service Broker.
 - **`MssqlCdcWaker`** in `@eventferry/mssql-cdc-relay` wakes the relay using SQL Server **Change Data Capture** on the outbox table. CDC is only a wake signal here. The outbox table stays the source of truth, and polling stays on as a safety net.
 
-Delivery is at-least-once end to end. See [Delivery Guarantees](/delivery-guarantees). The rest of this page covers the store first, then the [CDC waker](#cdc-waker-mssql-cdc-relay).
+Delivery is at-least-once end to end. See [Delivery Guarantees](/delivery-guarantees). The rest of this page covers the store first, then the [CDC waker](#cdc-waker-eventferry-mssql-cdc-relay).
+
+Writing Rust? See [SQL Server to Kafka in Rust](/rust/sql-server-to-kafka).
 
 ---
 

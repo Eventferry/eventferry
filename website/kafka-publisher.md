@@ -1,5 +1,5 @@
 ---
-title: "Kafka publisher for Node.js: kafkajs and Confluent"
+title: "Kafka publisher for Node.js: kafkajs, Confluent"
 description: "KafkaPublisher for Node.js wraps kafkajs or @confluentinc/kafka-javascript with error classification, DLQ headers, hooks, admin and health checks."
 ---
 
@@ -8,6 +8,8 @@ description: "KafkaPublisher for Node.js wraps kafkajs or @confluentinc/kafka-ja
 `KafkaPublisher` is the `Publisher` interface implementation for `@eventferry/kafka`. It wraps either `kafkajs` or `@confluentinc/kafka-javascript` (librdkafka) and adds error classification, DLQ headers, OTel-shaped tracing, lifecycle hooks, admin operations, health checks, and producer-fenced recovery. It works against Kafka and Redpanda.
 
 This page covers the core configuration. Deeper subsurfaces live on their own pages — security on [Authentication and TLS](/authentication-and-tls), Schema Registry on [Schema Registry](/schema-registry), transactions on [Transactions and EOS](/transactions-and-eos), OTel on [Observability](/observability), admin on [Admin Operations](/admin-operations).
+
+Writing Rust? See [Kafka settings for Rust](/rust/kafka-settings).
 
 ---
 

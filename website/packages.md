@@ -1,5 +1,5 @@
 ---
-title: "Packages: PostgreSQL, MySQL, SQL Server and Kafka adapters"
+title: "Packages: Postgres, MySQL, SQL Server, Kafka"
 description: "Guide to the nine eventferry packages for a Node.js transactional outbox: core, Postgres, MySQL, SQL Server, CDC relay, Kafka, MSK IAM, Schema Registry."
 ---
 
@@ -13,15 +13,15 @@ eventferry is a small monorepo of focused packages, each on **independent SemVer
 
 | Package | Role | Peer dependencies |
 |---|---|---|
-| [`@eventferry/core`](#eventferrycore) | Database- and broker-agnostic engine: `Relay`, types, `defineOutbox`, error taxonomy | none |
-| [`@eventferry/postgres`](#eventferrypostgres) | `PostgresStore`, migration SQL, `LISTEN/NOTIFY` waker, WAL streaming relay | `pg` ^8; optional `pg-logical-replication` ^2 |
-| [`@eventferry/mysql`](#eventferrymysql) | `MysqlStore`, migration SQL, binlog streaming relay | `mysql2` ^3; optional `@vlasky/zongji` ^0.6 |
-| [`@eventferry/mssql`](#eventferrymssql) | `MssqlStore` (`READPAST` claims), migration SQL, Service Broker waker | `mssql` >=10 <13 |
-| [`@eventferry/mssql-cdc-relay`](#eventferrymssql-cdc-relay) | Optional SQL Server waker driven by Change Data Capture | `@eventferry/core`, `@eventferry/mssql`, `mssql` >=10 <13 |
-| [`@eventferry/kafka`](#eventferrykafka) | `KafkaPublisher`, admin, consume subpath, producer tuning | `kafkajs` ^2 and/or `@confluentinc/kafka-javascript` ^1 (both optional; install the one you use) |
-| [`@eventferry/schema-registry`](#eventferryschema-registry) | Confluent Schema Registry serializer (Avro / Protobuf / JSON Schema) | optional `@kafkajs/confluent-schema-registry` ^3 |
-| [`@eventferry/kafka-iam`](#eventferrykafka-iam) | AWS MSK IAM SASL/OAUTHBEARER helper | optional `aws-msk-iam-sasl-signer-js` ^1 |
-| [`@eventferry/all`](#eventferryall) | Meta-package that re-exports everything above | none |
+| [`@eventferry/core`](#eventferry-core) | Database- and broker-agnostic engine: `Relay`, types, `defineOutbox`, error taxonomy | none |
+| [`@eventferry/postgres`](#eventferry-postgres) | `PostgresStore`, migration SQL, `LISTEN/NOTIFY` waker, WAL streaming relay | `pg` ^8; optional `pg-logical-replication` ^2 |
+| [`@eventferry/mysql`](#eventferry-mysql) | `MysqlStore`, migration SQL, binlog streaming relay | `mysql2` ^3; optional `@vlasky/zongji` ^0.6 |
+| [`@eventferry/mssql`](#eventferry-mssql) | `MssqlStore` (`READPAST` claims), migration SQL, Service Broker waker | `mssql` >=10 <13 |
+| [`@eventferry/mssql-cdc-relay`](#eventferry-mssql-cdc-relay) | Optional SQL Server waker driven by Change Data Capture | `@eventferry/core`, `@eventferry/mssql`, `mssql` >=10 <13 |
+| [`@eventferry/kafka`](#eventferry-kafka) | `KafkaPublisher`, admin, consume subpath, producer tuning | `kafkajs` ^2 and/or `@confluentinc/kafka-javascript` ^1 (both optional; install the one you use) |
+| [`@eventferry/schema-registry`](#eventferry-schema-registry) | Confluent Schema Registry serializer (Avro / Protobuf / JSON Schema) | optional `@kafkajs/confluent-schema-registry` ^3 |
+| [`@eventferry/kafka-iam`](#eventferry-kafka-iam) | AWS MSK IAM SASL/OAUTHBEARER helper | optional `aws-msk-iam-sasl-signer-js` ^1 |
+| [`@eventferry/all`](#eventferry-all) | Meta-package that re-exports everything above | none |
 
 ---
 
@@ -244,9 +244,9 @@ npm i @eventferry/all
 
 ## Other languages
 
-**Rust:** the crate [`eventferry`](https://crates.io/crates/eventferry) ([API docs](https://docs.rs/eventferry), [repository](https://github.com/Eventferry/rustferry)). It uses the same outbox table and sends the same Kafka messages as the npm packages, so a Rust and a TypeScript relay can run against one table. Version 0.1 has a PostgreSQL store and a Kafka publisher.
+**Rust:** the crate [`eventferry`](https://crates.io/crates/eventferry) has stores for PostgreSQL, MySQL / MariaDB and SQL Server, and a Kafka publisher. Start with [Transactional outbox in Rust](/rust/).
 
-Before you run both, read [Using it with the TypeScript packages](https://github.com/Eventferry/rustferry#using-it-with-the-typescript-packages), which also lists the [deliberate differences](https://github.com/Eventferry/rustferry#where-the-rust-version-differs).
+It uses the same outbox table and sends the same Kafka messages as the npm packages, so a Rust and a TypeScript relay can run against one table. Before you run both, read [One outbox table for Rust and Node.js](/rust/with-nodejs).
 
 ---
 

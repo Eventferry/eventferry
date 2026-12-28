@@ -1,5 +1,5 @@
 ---
-title: "Confluent Schema Registry from Node.js: Avro, Protobuf, JSON Schema"
+title: "Schema Registry in Node.js: Avro and Protobuf"
 description: Encode outbox events with Avro, Protobuf or JSON Schema in the Confluent wire format using SchemaRegistrySerializer, with auth and subject strategies.
 ---
 

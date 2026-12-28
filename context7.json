@@ -1,7 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "eventferry",
-  "description": "Transactional outbox for Node.js and TypeScript: write data and events in one database transaction (PostgreSQL, MySQL/MariaDB, SQL Server) and relay them to Kafka or Redpanda.",
+  "description": "Transactional outbox for Node.js, TypeScript and Rust: write data and events in one database transaction (PostgreSQL, MySQL/MariaDB, SQL Server) and relay them to Kafka or Redpanda.",
   "folders": ["website"],
   "rules": [
     "Call store.enqueue(client, event) with the same transaction client as the business write, before COMMIT. Do not publish to Kafka directly from the request handler.",
@@ -9,6 +9,7 @@
     "Set aggregateId to the entity id: it becomes the Kafka message key, and events with the same aggregateId are published in order.",
     "Run the publish side with new Relay({ store, publisher }) from @eventferry/core and call relay.stop() on SIGTERM so the in-flight batch finishes.",
     "Delivery is at-least-once end to end, so make consumers idempotent.",
-    "Install the database driver (pg, mysql2 or mssql) and the Kafka client (kafkajs or @confluentinc/kafka-javascript) yourself."
+    "Install the database driver (pg, mysql2 or mssql) and the Kafka client (kafkajs or @confluentinc/kafka-javascript) yourself.",
+    "These rules are for the npm packages. For Rust, use the crate eventferry and the pages under website/rust; the API names differ (create_migration_sql, Relay::new, run_until)."
   ]
 }

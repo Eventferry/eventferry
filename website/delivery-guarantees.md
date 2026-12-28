@@ -1,5 +1,5 @@
 ---
-title: "Delivery guarantees: at-least-once and per-aggregate ordering"
+title: "At-least-once delivery, ordered per aggregate"
 description: "What eventferry guarantees from database commit to Kafka ack: at-least-once delivery, per-aggregate ordering, and what consumers must do about duplicates."
 ---
 
@@ -20,7 +20,7 @@ Two consequences:
 
 The transactional producer (`transactional: true`) makes each published batch atomic on the broker. That is exactly-once only for the broker hop, not for the whole pipeline: the relay can still publish a row twice (see below), so end-to-end delivery stays at-least-once.
 
-Anything outside this contract (synchronous publish-then-commit, queue-first-then-DB, a disk log as outbox) is a different pattern with different trade-offs. See [Patterns we don't implement](#patterns-we-dont-implement).
+Anything outside this contract (synchronous publish-then-commit, queue-first-then-DB, a disk log as outbox) is a different pattern with different trade-offs. See [Patterns we don't implement](#patterns-we-don-t-implement).
 
 ---
 
