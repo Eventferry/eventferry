@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vitepress dev",
     "build": "vitepress build",
+    "check": "node check-dist.mjs",
     "preview": "vitepress preview"
   },
   "devDependencies": {

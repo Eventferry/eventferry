@@ -1,6 +1,7 @@
 ---
 title: eventferry vs Debezium vs other outbox libraries
-description: "Compare eventferry with Debezium, pg-transactional-outbox, pg-boss, BullMQ, a hand-rolled outbox and publish-after-commit, and see when each fits a Node.js service."
+titleTemplate: false
+description: "Compare eventferry with Debezium, pg-transactional-outbox, pg-boss, BullMQ and a hand-rolled outbox, and see when each one fits your service."
 ---
 
 # eventferry vs Debezium vs other outbox libraries
@@ -24,7 +25,7 @@ Debezium reads the database's replication log (the Postgres WAL, the MySQL binlo
 
 eventferry does the same job from inside your Node.js process:
 
-- **Where it runs.** eventferry is a set of npm packages. The relay can run inside your existing service or as a small worker; there is no Connect cluster to run.
+- **Where it runs.** eventferry is a set of npm packages. The relay can run inside your existing service or as a small worker; there is no Connect cluster to run. For Rust services there is a [crate](/rust/) that does the same.
 - **What it publishes.** Your service enqueues domain events, optionally validated against a typed registry ([type-safe events](/type-safe-events)). eventferry does not capture changes to arbitrary tables; it publishes what you put in the outbox.
 - **How it reads.** The default relay polls the outbox table with `FOR UPDATE SKIP LOCKED` (PostgreSQL, MySQL) or `READPAST` (SQL Server). For lower latency it can wake on Postgres `LISTEN/NOTIFY`, stream from the Postgres WAL or the MySQL binlog, or wake on SQL Server Service Broker or CDC. See [PostgreSQL to Kafka without Debezium](/postgres-to-kafka), [MySQL binlog to Kafka](/mysql-binlog-to-kafka) and [SQL Server CDC to Kafka](/sql-server-cdc-to-kafka).
 - **Ordering.** The polling relay keeps strict per-aggregate order across any number of relays and retries. The streaming relays give that up when a retried failure lands after later rows of the same aggregate ([delivery guarantees](/delivery-guarantees)).
@@ -53,7 +54,7 @@ Most outbox libraries lock you to one Kafka client, only poll, and skip ordering
 
 [pg-transactional-outbox](https://github.com/Zehelein/pg-transactional-outbox) is an established Node.js library for the outbox **and the inbox** pattern on PostgreSQL. It is broker-agnostic: you write the publisher (its example uses RabbitMQ), and it reads the outbox with a polling listener or a logical replication listener.
 
-| | pg-transactional-outbox | eventferry |
+| Feature | pg-transactional-outbox | eventferry |
 | --- | --- | --- |
 | Databases | PostgreSQL | PostgreSQL, MySQL / MariaDB, SQL Server |
 | Broker | any; you write the publisher | Kafka / Redpanda; publisher included |

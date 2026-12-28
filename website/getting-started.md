@@ -1,5 +1,5 @@
 ---
-title: "Getting started: transactional outbox from Node.js to Kafka"
+title: "Getting started: Node.js transactional outbox"
 description: "Install eventferry and run a transactional outbox from Node.js to Kafka on PostgreSQL, MySQL or SQL Server in three steps, with runnable code."
 ---
 
@@ -18,7 +18,7 @@ A working transactional outbox in three steps: create the table, enqueue inside 
 - **Kafka** or **Redpanda**, reached through `kafkajs` ^2 or `@confluentinc/kafka-javascript` ^1
 - One of these databases:
 
-| | PostgreSQL | MySQL / MariaDB | SQL Server |
+| Requirement | PostgreSQL | MySQL / MariaDB | SQL Server |
 | --- | --- | --- | --- |
 | Package | `@eventferry/postgres` | `@eventferry/mysql` | `@eventferry/mssql` |
 | Versions | 13+ | MySQL 8.0.1+, MariaDB 10.6+ | 2016 SP1+, Azure SQL Database, Azure SQL Managed Instance |

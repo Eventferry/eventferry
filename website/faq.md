@@ -43,7 +43,7 @@ eventferry is publisher-only: it is not a broker, not a consumer framework, and 
 
 Debezium reads the database's binlog/WAL with no application coupling, so your code doesn't know an event was emitted. eventferry's `enqueue` is an **explicit** call in your business handler: you choose what becomes an event and shape its payload.
 
-| | eventferry | Debezium |
+| Aspect | eventferry | Debezium |
 |---|---|---|
 | Coupling to your code | Explicit `enqueue` call | None (reads the database log) |
 | Payload shape | Whatever you write | Whatever the row looks like |
@@ -79,6 +79,12 @@ The outbox closes that window by committing the intent to publish together with 
 To the broker, it can be: enable the transactional producer (`transactional: true` with a stable `transactionalId`) and each batch lands atomically. See [Transactions and EOS](/transactions-and-eos).
 
 End to end it is **at-least-once**. A crash after publishing but before a row is marked `done` republishes it, and a publish slower than `claimTimeoutMs` can be reclaimed and published twice. Consumers should dedupe on the `message-id` header. See [Delivery Guarantees](/delivery-guarantees).
+
+---
+
+## Is there a Rust version?
+
+Yes. The crate [`eventferry`](/rust/) has stores for PostgreSQL, MySQL / MariaDB and SQL Server, and a Kafka publisher. It shares the outbox table and the message format with the npm packages, so [relays of both kinds can work on one table](/rust/with-nodejs). Log streaming, Schema Registry and AWS MSK IAM exist only in Node.js so far.
 
 ---
 

@@ -1,5 +1,5 @@
 ---
-title: "Observability: OpenTelemetry tracing, hooks and health checks"
+title: "OpenTelemetry tracing, hooks and health checks"
 description: Wire OpenTelemetry tracing, relay and publisher hooks, librdkafka stats and healthCheck into eventferry without adding an observability dependency.
 ---
 

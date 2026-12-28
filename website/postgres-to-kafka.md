@@ -11,6 +11,8 @@ To be clear about scope: eventferry streams the events of your **outbox table**,
 
 PostgreSQL 13+ is supported. This page covers the store, the schema, the claim query and the trade-offs between the three modes.
 
+Writing Rust? See [PostgreSQL to Kafka in Rust](/rust/postgres-to-kafka).
+
 ---
 
 ## Install

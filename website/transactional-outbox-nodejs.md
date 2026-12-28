@@ -7,6 +7,8 @@ description: "Implement the transactional outbox pattern in Node.js and TypeScri
 
 eventferry implements the transactional outbox pattern for Node.js and TypeScript on PostgreSQL, MySQL / MariaDB and SQL Server, publishing to Kafka or Redpanda. This page explains the problem the pattern solves, the moving parts, and the invariants eventferry upholds. Read it once before the other pages: they assume you know which actor owns which step.
 
+Writing Rust? Read [Transactional outbox in Rust](/rust/) instead.
+
 ---
 
 ## The dual-write problem

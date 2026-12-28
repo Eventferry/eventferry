@@ -1,5 +1,5 @@
 ---
-title: Type-safe Kafka events with Zod and Standard Schema
+title: Type-safe Kafka events with Zod in TypeScript
 description: Declare outbox topics once with defineOutbox and any Standard Schema validator (Zod, Valibot, ArkType) for typed, validated Kafka events on both sides.
 ---
 

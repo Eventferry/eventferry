@@ -1,5 +1,5 @@
 ---
-title: "Kafka authentication and TLS (SASL, SCRAM, mTLS)"
+title: "Kafka authentication and TLS: SASL, SCRAM, mTLS"
 description: "Configure Kafka authentication and TLS in eventferry: one-way TLS, mTLS, SASL PLAIN, SCRAM-SHA-256/512 and OAUTHBEARER on kafkajs and confluent."
 ---
 

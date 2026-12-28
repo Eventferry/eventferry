@@ -1,5 +1,5 @@
 ---
-title: "Kafka transactions and exactly-once (EOS) in Node.js"
+title: Kafka transactions and exactly-once in Node.js
 description: "Kafka transactions and exactly-once (EOS) in Node.js with eventferry: idempotent and transactional producers, transactionalId rules, and fenced recovery."
 ---
 

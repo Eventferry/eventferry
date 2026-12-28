@@ -13,6 +13,8 @@ One important limit: the binlog relay does **not persist its binlog position yet
 
 Requirements: MySQL 8.0.1+ or MariaDB 10.6+, InnoDB, Node.js 18+.
 
+Writing Rust? See [MySQL and MariaDB to Kafka in Rust](/rust/mysql-to-kafka).
+
 ---
 
 ## Install

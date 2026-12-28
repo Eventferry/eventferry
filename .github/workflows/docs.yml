@@ -37,6 +37,7 @@ jobs:
           cache-dependency-path: website/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - run: pnpm run check
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.event_name != 'pull_request'
         with:
@@ -75,11 +76,11 @@ jobs:
         run: |
           # A push submits the pages it changed; a manual run (no previous commit) submits every page.
           if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            files=$(git diff --name-only "$BEFORE" HEAD -- 'website/*.md')
+            files=$(git diff --name-only --no-renames "$BEFORE" HEAD -- 'website/*.md')
           else
-            files=$(ls website/*.md)
+            files=$(git ls-files 'website/*.md')
           fi
-          urls=$(printf '%s\n' $files | sed -n 's#^website/\(.*\)\.md$#\1#p' | sed 's#^index$##' \
+          urls=$(printf '%s\n' $files | sed -n 's#^website/\(.*\)\.md$#\1#p' | sed -e 's#^index$##' -e 's#/index$#/#' \
             | jq -R --arg s "$SITE" '$s + .' | jq -sc .)
           if [ "$urls" = "[]" ]; then echo "No page changed."; exit 0; fi
           echo "Submitting: $urls"
