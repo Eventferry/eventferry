@@ -35,7 +35,7 @@ features:
     link: /packages
     linkText: Packages
   - title: Strict per-aggregate ordering
-    details: Events for the same entity are published in order, even with many relays and retries.
+    details: Events for the same entity are published in order, even with many polling relays and retries.
     link: /delivery-guarantees
     linkText: Delivery guarantees
   - title: Retries and dead-lettering
@@ -82,6 +82,7 @@ cargo add eventferry --features postgres,kafka
 - **PostgreSQL:** [PostgreSQL to Kafka without Debezium](/postgres-to-kafka): polling, `LISTEN/NOTIFY` and WAL streaming.
 - **MySQL / MariaDB:** [MySQL binlog to Kafka in Node.js](/mysql-binlog-to-kafka).
 - **SQL Server / Azure SQL:** [SQL Server CDC to Kafka in Node.js](/sql-server-cdc-to-kafka).
+- **Questions?** The [FAQ](/faq) covers exactly-once delivery, Redpanda, managed services and more.
 
 ### Rust
 
@@ -92,6 +93,6 @@ cargo add eventferry --features postgres,kafka
 ### Both
 
 - **Comparing options?** [eventferry vs Debezium vs other outbox libraries](/eventferry-vs-debezium).
-- **Questions?** The [FAQ](/faq) covers exactly-once delivery, Redpanda, managed services and more.
+- **Two languages, one table?** [Rust and Node.js together](/rust/with-nodejs).
 
 eventferry is MIT-licensed. The Node.js packages are on [npm](https://www.npmjs.com/search?q=%40eventferry) ([source](https://github.com/Eventferry/eventferry)), the Rust crate is on [crates.io](https://crates.io/crates/eventferry) ([source](https://github.com/Eventferry/rustferry)).

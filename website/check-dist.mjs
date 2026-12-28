@@ -20,13 +20,13 @@ const served = (url) => {
 };
 
 const pages = [...read("sitemap.xml").matchAll(/<loc>(.*?)<\/loc>/g)].map((m) => m[1]);
-const htmlFiles = readdirSync(DIST, { recursive: true }).filter((f) => /^(?!.*(^|\/)(\._|404|google)).*\.html$/.test(f));
+const htmlFiles = readdirSync(DIST, { recursive: true }).filter((f) => /^(?!404\.html|google[0-9a-f]+\.html|(.*\/)?\._).*\.html$/.test(f));
 check(pages.length === htmlFiles.length, "sitemap.xml", `lists ${pages.length} pages, the build has ${htmlFiles.length}`);
 
 const llms = read("llms.txt");
 const llmsFull = read("llms-full.txt");
 const ids = new Map(); // page URL -> the ids a "#anchor" can point to
-const anchors = [];
+const links = [];
 const seen = { title: new Map(), description: new Map() };
 
 for (const url of pages) {
@@ -43,7 +43,7 @@ for (const url of pages) {
     seen[kind].set(text, page);
   }
   ids.set(url, new Set([...html.matchAll(/ id="(.*?)"/g)].map((m) => decode(m[1]))));
-  for (const [, href] of html.matchAll(/<a [^>]*?href="([^"]*#[^"]+)"/g)) anchors.push([page, new URL(decode(href), url)]);
+  for (const [, href] of html.matchAll(/<a [^>]*?href="([^"]+)"/g)) links.push([page, new URL(decode(href), url)]);
   check(html.match(/<h1[ >]/g)?.length === 1, page, "needs exactly one <h1>");
   check(attr(html, /<link rel="canonical" href="(.*?)"/) === url, page, "canonical URL is not the page's own URL");
 
@@ -60,12 +60,13 @@ for (const url of pages) {
     check(pages.includes(crumb.item), page, `breadcrumb leads nowhere: ${crumb.item}`);
 }
 
-for (const [page, target] of anchors) {
+for (const [page, target] of links.filter(([, target]) => target.href.startsWith(SITE))) {
   const known = ids.get(target.origin + target.pathname);
-  check(!known || known.has(decodeURIComponent(target.hash.slice(1))), page, `dead anchor: ${target.pathname}${target.hash}`);
+  check(known || served(target.href), page, `dead link: ${target.pathname}`);
+  check(!known || !target.hash || known.has(decodeURIComponent(target.hash.slice(1))), page, `dead anchor: ${target.pathname}${target.hash}`);
 }
 
-for (const [url] of llms.matchAll(/https:\/\/eventferry\.github\.io\/eventferry\/[^\s)>\]<,]*/g))
+for (const [url] of llms.matchAll(/https:\/\/eventferry\.github\.io\/eventferry\/(?:[^\s)>\]<,]*[\w/])?/g))
   check(served(url), "llms.txt", `dead link: ${url}`);
 
 if (errors.length > 0) {

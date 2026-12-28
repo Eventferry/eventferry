@@ -76,7 +76,7 @@ jobs:
         run: |
           # A push submits the pages it changed; a manual run (no previous commit) submits every page.
           if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            files=$(git diff --name-only "$BEFORE" HEAD -- 'website/*.md')
+            files=$(git diff --name-only --no-renames "$BEFORE" HEAD -- 'website/*.md')
           else
             files=$(git ls-files 'website/*.md')
           fi

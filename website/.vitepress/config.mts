@@ -138,6 +138,8 @@ export default defineConfig({
     ["meta", { name: "twitter:card", content: "summary_large_image" }],
     ["meta", { name: "twitter:image", content: `${SITE_URL}og-image.png` }],
     ["meta", { name: "context7-site-verification", content: CONTEXT7_SITE_KEY }],
+    // The theme's own color for the language label of a code block is too faint to read.
+    ["style", {}, "html:root{--vp-code-lang-color:var(--vp-c-text-2)}"],
   ],
 
   // Per-page canonical URL and social tags, merged into the page's frontmatter.

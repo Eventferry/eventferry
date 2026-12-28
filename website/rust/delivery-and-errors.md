@@ -5,7 +5,7 @@ description: "What the eventferry crate guarantees: at-least-once delivery, orde
 
 # Delivery, retries and dead letters in Rust
 
-An event whose transaction committed reaches Kafka **at least once**. The events of one aggregate are published in order. A crash, a timeout or a lost acknowledgement can send a message twice, so your consumers have to drop duplicates.
+An event whose transaction committed is published **at least once**, unless the relay has to give it up: after five failed attempts, or at once if Kafka refuses it for good. Set a [dead-letter topic](#dead-letter-topic), so that you do not lose sight of those. The events of one aggregate are published in order. A crash, a timeout or a lost acknowledgement can send a message twice, so your consumers have to drop duplicates.
 
 This page says what happens when something goes wrong. Read it before you go to production.
 
@@ -54,9 +54,10 @@ async fn handle_once(pool: &sqlx::PgPool, message_id: &str) -> Result<bool, sqlx
 
 The relay claims only the oldest unfinished event of each aggregate. A later one waits until the earlier one is published or given up. This holds across any number of relays.
 
-Two things can still break it:
+Three things can still break it:
 
 - **More partitions.** Kafka picks the partition from the key and the number of partitions. If a topic grows, new events of an aggregate can go to another partition than the old ones.
+- **A `key` of your own.** Events of one aggregate that have different keys go to different partitions. Keep one key per aggregate.
 - **An event that was given up.** It no longer holds up its aggregate, so later events go out. If you put it back afterwards, it arrives after them.
 
 ---
@@ -98,12 +99,13 @@ Set one with `Relay::dlq_topic("orders.dlq")`. A record that is given up is copi
 
 - **Create the topic yourself.** If it is missing, the copy fails. The row then stays in the outbox and is tried again every 30 seconds, with no limit, and later events of its aggregate wait. [`ensure_topics`](/rust/kafka-settings#create-topics-at-the-start) creates it for you.
 - **Give it a larger `max.message.bytes`.** The copy carries the same payload and more headers, so a limit that refused the record would refuse the copy too.
+- **One kind of row gets no copy.** If Rust [cannot decode the JSON](/rust/with-nodejs#where-rust-differs) of a row, the relay marks it `dead` right away.
 
 ---
 
 ## What happens in a Kafka outage?
 
-Each attempt fails after 20 seconds, and there are five by default. So records begin to run out of attempts after two to four minutes.
+Each attempt fails after 20 seconds, or up to 40 with a `transactional_id`, and there are five by default. So records begin to run out of attempts after about two minutes, or up to four.
 
 With a dead-letter topic they stay in the outbox while Kafka is away, because the copy cannot be sent either. They go out once Kafka is back. If it comes back at the moment the copies are waiting, some land on the dead-letter topic instead, and their rows become `dead`. Nothing is lost, but expect a few copies there after an outage.
 
@@ -154,6 +156,8 @@ impl RelayHooks for Metrics {
     }
 }
 ```
+
+`on_dead` is not called for a row whose JSON cannot be decoded. The relay only logs that one. To catch every case, also count the rows with `status = 4`.
 
 Hooks run inside the relay's loop. One that blocks holds the relay up, and one that panics ends it.
 

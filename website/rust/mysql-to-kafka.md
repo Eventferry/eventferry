@@ -70,6 +70,8 @@ It can work by chance for a while. Once another client has logged in, the server
 
 The table stores times without a zone. eventferry writes and compares them in the server's global `time_zone`, whatever the session uses. In a zone with daylight saving time, claims and retries are off by an hour when the clocks change. UTC avoids that.
 
+If a Node.js relay works on the same table, do not set another session time zone in its pool.
+
 ### Send exact numbers as strings
 
 MySQL can change the last digit of a JSON number that uses the full precision of an `f64`: `23.308445025757262` comes back as `23.308445025757266`. Amounts such as `1249.99` are safe. If every digit counts, send a string.

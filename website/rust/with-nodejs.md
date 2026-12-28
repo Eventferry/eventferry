@@ -1,11 +1,12 @@
 ---
 title: One outbox table for Rust and Node.js
 description: "Run a Rust relay and a Node.js relay on the same outbox table: what they share, which versions fit together, and how to move from one to the other."
+next: false
 ---
 
 # One outbox table for Rust and Node.js
 
-The Rust crate `eventferry` and the [`@eventferry/*` packages](/packages) for Node.js are interchangeable on one table. A Node.js service can write the events and a Rust process can publish them, or the other way round. You can also run relays of both kinds side by side.
+The Rust crate `eventferry` and the [`@eventferry/*` packages](/packages) for Node.js are interchangeable on one table, as long as both send plain JSON, which is the default. A Node.js service can write the events and a Rust process can publish them, or the other way round. You can also run relays of both kinds side by side.
 
 ---
 
@@ -15,7 +16,7 @@ The Rust crate `eventferry` and the [`@eventferry/*` packages](/packages) for No
 | --- | --- |
 | **Table** | The same SQL, character for character, and the same status codes. |
 | **Claims** | Only the oldest unfinished row of each aggregate. A claim lasts 60 seconds. |
-| **Kafka message** | The same key, value bytes, headers and partition. |
+| **Kafka message** | The same key, value bytes, headers and partition, with the default serializer. |
 | **Retries** | 5 attempts, from 200 ms up to 30 s, with full jitter. |
 | **Dead letters** | The same headers, with the exceptions [below](#where-rust-differs). |
 
@@ -43,7 +44,15 @@ If you use a `transactional_id`, also use `@eventferry/core` 3.5.0 and `@eventfe
 
 ## Move a relay from Node.js to Rust
 
-You do not have to stop anything:
+First compare the two relays. These settings must match:
+
+- **The table and the dead-letter topic.**
+- **The retry limits and the claim timeout.** The defaults match.
+- **The [partitioner](/rust/kafka-settings#defaults).** The defaults match. The kafkajs option `partitioner: "legacy"` does not, and one aggregate could then land on two partitions.
+- **The serializer.** If your Node.js relay has one of its own, for example for the [Schema Registry](/schema-registry), a Rust relay beside it would mix plain JSON into the same topics. The crate has no Schema Registry, so you would have to write that serializer yourself (`Relay::serializer`).
+- **The time zone, on MySQL and MariaDB.** Leave the session time zone of the Node.js pool at the server's default. With another one, one relay can take rows that the other has just claimed.
+
+Then move over. You do not have to stop anything:
 
 1. Start the Rust relay on the same table and the same topics. From now on both relays share the work.
 2. Watch the Rust relay's logs and your consumers.
@@ -51,9 +60,14 @@ You do not have to stop anything:
 
 Your producers can stay in Node.js. To go back, do the same in the other direction.
 
-Before you start, compare the settings: the table name, the dead-letter topic, the retry limits and the [partitioner](/rust/kafka-settings#defaults). The default partitioners match. The kafkajs option `partitioner: "legacy"` does not, and one aggregate could then land on two partitions.
+### From a streaming relay
 
-One case is different: the [WAL](/postgres-to-kafka) and [binlog](/mysql-binlog-to-kafka) streaming relays of the Node.js packages. A streaming relay publishes the new rows itself, and the Rust relay would claim the same rows and send them a second time. Stop the streaming relay before you start the Rust one.
+The [WAL](/postgres-to-kafka) and [binlog](/mysql-binlog-to-kafka) streaming relays of the Node.js packages cannot share the work. They publish the new rows themselves, and a Rust relay beside them would claim the same rows and send them again. So change over in this order:
+
+1. Stop the streaming relay.
+2. If it ran with `markPublished: false`, the rows it has sent are still pending. Set those to done (`status = 2`), or the Rust relay sends all of them again.
+3. Start the Rust relay. It also sends the rows that were written in between.
+4. On PostgreSQL, drop the replication slot with `pg_drop_replication_slot`. As long as an unused slot exists, the server keeps its WAL.
 
 ---
 

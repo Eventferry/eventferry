@@ -67,7 +67,7 @@ async fn place_order(pool: &sqlx::PgPool, store: &PostgresStore, id: &str) -> Re
 }
 ```
 
-Besides `headers`, you can set `key` (the Kafka key, if it should not be the aggregate id), `message_id` (a UUID, if you have your own) and `trace_id`.
+Besides `headers`, you can set `key` (the Kafka key, if it should not be the aggregate id; keep [one key per aggregate](/rust/delivery-and-errors#when-is-the-order-kept)), `message_id` (a UUID, if you have your own) and `trace_id`.
 
 ### Diesel, SeaORM and tokio-postgres
 
@@ -105,7 +105,7 @@ async fn relay(pool: sqlx::PgPool) -> Result<(), BoxError> {
 | `Relay::poll_interval` | 200 ms | How long to wait when nothing is due. |
 | `Relay::retry` | 5 attempts, 200 ms to 30 s | See [retries](/rust/delivery-and-errors#retries). |
 | `Relay::dlq_topic` | none | Where records go that were given up. |
-| `PostgresStore::table` | `outbox` | The table. One store and one relay per table. |
+| `PostgresStore::table` | `outbox` | The table. A store and its relay serve one table. |
 | `PostgresStore::claim_timeout` | 60 s | After this time another relay may take over a claimed row. |
 
 ### How many relays can I run?
@@ -148,16 +148,16 @@ Rows that are `done` stay in the table until you delete them. Nothing does that 
 ```rust
 use std::time::Duration;
 
-use eventferry::BoxError;
 use eventferry::postgres::PostgresStore;
 
-async fn clean_up(store: PostgresStore) -> Result<(), BoxError> {
+async fn clean_up(store: PostgresStore) {
     loop {
         // Older than a day, 1,000 rows per statement, no limit on the total.
-        let deleted = store
-            .purge_done(Duration::from_secs(24 * 3600), 1_000, None)
-            .await?;
-        println!("deleted {deleted} published events");
+        let day = Duration::from_secs(24 * 3600);
+        match store.purge_done(day, 1_000, None).await {
+            Ok(deleted) => println!("deleted {deleted} published events"),
+            Err(error) => eprintln!("cleanup failed, next try in an hour: {error}"),
+        }
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
 }

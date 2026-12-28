@@ -41,7 +41,7 @@ store
 tx.commit().await?;
 ```
 
-An event exists if, and only if, its transaction committed. Sending it is the job of the relay, which goes on until Kafka has accepted it.
+An event exists if, and only if, its transaction committed. Sending it is the job of the relay, which tries again when Kafka is away. If it has to give up, the event goes to a [dead-letter topic](/rust/delivery-and-errors#dead-letter-topic), if you have set one.
 
 ---
 
